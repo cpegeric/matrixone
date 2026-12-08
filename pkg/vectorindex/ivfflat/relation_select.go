@@ -59,37 +59,15 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		return nil, moerr.NewInternalErrorNoCtx("relation select without a consumer")
 	}
 	parallel := max(req.Parallel, 1)
-	partitionCount, partitionIndex := max(s.partitionCount, 1), s.partitionIndex
 	var statsStart time.Time
 	if s.executionStats != nil {
 		statsStart = time.Now()
 	}
-	ctx, txn, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
+	ranges, err := s.openRanges(req.ReadPolicy, req.Schema, req.Table, req.BlockFilters, s.partitionCount, s.partitionIndex)
 	if err != nil {
 		return nil, err
 	}
-	if tableDef == nil {
-		return nil, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
-	}
-	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
-		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
-	}
-	relData, err := rel.Ranges(ctx, engine.RangesParam{
-		BlockFilters: req.BlockFilters,
-		TxnOffset:    s.txnOffset,
-		Policy:       relationScanPolicy(partitionCount, s.ownsInMemory),
-		Rsp: &engine.RangesShuffleParam{
-			Node:              &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef},
-			CNCNT:             partitionCount,
-			CNIDX:             partitionIndex,
-			IsLocalCN:         s.ownsInMemory,
-			ShuffleByObjectID: partitionCount > 1,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
+	ctx, txn, rel, tableDef, relData := ranges.ctx, ranges.txn, ranges.rel, ranges.tableDef, ranges.data
 	fs, err := fileservice.Get[fileservice.FileService](s.proc.GetFileService(), defines.SharedFileServiceName)
 	if err != nil {
 		return nil, err

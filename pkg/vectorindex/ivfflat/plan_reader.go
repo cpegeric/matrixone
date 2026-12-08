@@ -329,17 +329,7 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		if !types.MembershipKeyTypeCompatible(r.req.MembershipFilter.Type().Oid, types.T(r.spec.SourceTableDef.Cols[pkPos].Typ.Id)) {
 			return moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
 		}
-		if docfilter.SupportsBitset(r.req.MembershipFilter.Type()) {
-			admission := docfilter.AdmissionForService(r.proc.GetService())
-			var data []byte
-			data, err = docfilter.BuildKeysWithMemoryAdmission(r.proc.Ctx, r.req.MembershipFilter, admission)
-			if err == nil {
-				r.ownedMembership, err = docfilter.NewWithMemoryAdmission(data, admission)
-			}
-		} else {
-			r.ownedMembership, err = docfilter.NewExactKeys(r.proc.Ctx, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ), docfilter.AdmissionForService(r.proc.GetService()))
-		}
-		if err != nil {
+		if r.ownedMembership, err = newExactMembership(r.proc, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ)); err != nil {
 			return err
 		}
 	}
@@ -770,6 +760,52 @@ type relationScanner struct {
 
 var _ sqlexec.RelationScanExecutor = (*relationScanner)(nil)
 
+// relationRanges is a relation opened for a scan and the ranges of its partition.
+type relationRanges struct {
+	ctx      context.Context
+	txn      client.TxnOperator
+	rel      engine.Relation
+	tableDef *plan.TableDef
+	data     engine.RelData
+}
+
+// openRanges opens table of schema as openRelation does, with the table's preload group
+// and, for an entries table, the index-file policy in the context, and returns the ranges
+// of partition partitionIndex of partitionCount (at least 1): the objects the partition
+// owns by object id, and the in-memory rows on the CN that owns them.
+func (s *relationScanner) openRanges(
+	policy fileservice.Policy, schema, table string, blockFilters []*plan.Expr, partitionCount, partitionIndex int32,
+) (relationRanges, error) {
+	ctx, txn, rel, tableDef, err := s.openRelation(policy, schema, table)
+	if err != nil {
+		return relationRanges{}, err
+	}
+	if tableDef == nil {
+		return relationRanges{}, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", schema, table)
+	}
+	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
+	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
+	}
+	partitionCount = max(partitionCount, 1)
+	data, err := rel.Ranges(ctx, engine.RangesParam{
+		BlockFilters: blockFilters,
+		TxnOffset:    s.txnOffset,
+		Policy:       relationScanPolicy(partitionCount, s.ownsInMemory),
+		Rsp: &engine.RangesShuffleParam{
+			Node:              &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef},
+			CNCNT:             partitionCount,
+			CNIDX:             partitionIndex,
+			IsLocalCN:         s.ownsInMemory,
+			ShuffleByObjectID: partitionCount > 1,
+		},
+	})
+	if err != nil {
+		return relationRanges{}, err
+	}
+	return relationRanges{ctx: ctx, txn: txn, rel: rel, tableDef: tableDef, data: data}, nil
+}
+
 // openRelation opens table of schema in the scan's transaction, with policy added to the
 // read policy of the scan's context.
 func (s *relationScanner) openRelation(policy fileservice.Policy, schema, table string) (
@@ -810,52 +846,20 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 	if req.FilterHint.BF != nil {
 		defer req.FilterHint.BF.Free()
 	}
-	ctx, _, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
-	if err != nil {
-		return res, err
-	}
-	if tableDef == nil {
-		return res, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
-	}
-	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
-	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
-		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
-	}
 	var statsStart time.Time
 	if s.executionStats != nil {
 		statsStart = time.Now()
 	}
-
-	partitionCount := req.PartitionCount
+	partitionCount, partitionIndex := req.PartitionCount, req.PartitionIndex
 	if partitionCount <= 0 {
-		partitionCount = s.partitionCount
+		partitionCount, partitionIndex = s.partitionCount, s.partitionIndex
 	}
-	if partitionCount <= 0 {
-		partitionCount = 1
-	}
-	partitionIndex := req.PartitionIndex
-	if req.PartitionCount <= 0 {
-		partitionIndex = s.partitionIndex
-	}
-	txnOffset := s.txnOffset
-
-	rsp := &engine.RangesShuffleParam{
-		Node:              &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef},
-		CNCNT:             partitionCount,
-		CNIDX:             partitionIndex,
-		IsLocalCN:         s.ownsInMemory,
-		ShuffleByObjectID: partitionCount > 1,
-	}
-	policy := relationScanPolicy(partitionCount, s.ownsInMemory)
-	relData, err := rel.Ranges(ctx, engine.RangesParam{
-		BlockFilters: req.BlockFilters,
-		TxnOffset:    txnOffset,
-		Policy:       policy,
-		Rsp:          rsp,
-	})
+	ranges, err := s.openRanges(req.ReadPolicy, req.Schema, req.Table, req.BlockFilters, partitionCount, partitionIndex)
 	if err != nil {
 		return res, err
 	}
+	ctx, rel, tableDef, relData := ranges.ctx, ranges.rel, ranges.tableDef, ranges.data
+	txnOffset := s.txnOffset
 	selectedBlocks := 0
 	if relData != nil {
 		selectedBlocks = relData.DataCnt()

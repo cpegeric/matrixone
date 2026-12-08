@@ -130,24 +130,9 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		return executor.Result{}, err
 	}
 	if storageTopK || filteredStorageTopK {
-		entryExpr := ivfColExpr(3, queryType)
-		queryExpr := &plan.Expr{
-			Typ: queryType,
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_VecVal{VecVal: string(queryBytes)},
-			}},
-		}
-		indexParam.OrderBy[0].Expr, err = ivfFuncExpr(
-			sqlproc.GetContext(),
-			metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-			entryExpr,
-			queryExpr,
-		)
-		if err != nil {
+		if indexParam, err = entryTopParam(sqlproc, idxcfg, tblcfg, queryBytes, queryType, limit, orderFlag, storageRange); err != nil {
 			return executor.Result{}, err
 		}
-		indexParam.OrigFuncName = tblcfg.OrigFuncName
-		indexParam.DistRange = storageRange
 	}
 	if storageTopK {
 		filter = prefixFilter
@@ -182,48 +167,8 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		FilterBeforeTopK:  filteredStorageTopK,
 		FilterHint:        filterHint,
 		BatchTransform: func(bat *batch.Batch) error {
-			batchResult := executor.Result{Batches: []*batch.Batch{bat}, Mp: sqlproc.Proc.Mp()}
-			storageDistance := len(bat.Vecs) == len(columns)+1
-			if storageTopK && !storageDistance {
-				return moerr.NewInternalErrorNoCtxf(
-					"ivfflat storage Top-K returned %d vectors, expected %d", len(bat.Vecs), len(columns)+1)
-			}
-			var loadedColumns []int
-			if storageDistance && bat.RowCount() != 0 {
-				// Storage Top-K may omit the embedding after scoring. Only that
-				// slot may be empty; scalar and distance columns must stay aligned.
-				if bat.Vecs[3].Length() == 0 {
-					loadedColumns = make([]int, 0, len(bat.Vecs)-1)
-				}
-				for pos, vec := range bat.Vecs {
-					if pos == 3 && loadedColumns != nil {
-						continue
-					}
-					if vec.Length() != bat.RowCount() {
-						return moerr.NewInternalErrorNoCtxf("ivfflat storage Top-K column %d has %d rows, expected %d", pos, vec.Length(), bat.RowCount())
-					}
-					if loadedColumns != nil {
-						loadedColumns = append(loadedColumns, pos)
-					}
-				}
-			}
-			if !storageDistance {
-				if transformErr := appendEntryDistances(sqlproc, &batchResult, queryBytes, queryType,
-					metric.MetricTypeToDistFuncName[metricType]); transformErr != nil {
-					return transformErr
-				}
-			}
-			if transformErr := idx.filterEntryDistanceRange(&batchResult, sqlproc.IndexReaderParam.GetDistRange(),
-				tblcfg.OrigFuncName, metricType, loadedColumns, sqlproc.Proc.Mp()); transformErr != nil {
-				return transformErr
-			}
-			// Distance and exact filters have consumed the high-width entry vector.
-			// Keep a typed empty slot for batch alignment, but do not retain/copy
-			// embeddings in the bounded Top-K accumulator.
-			entryType := *bat.Vecs[3].GetType()
-			bat.Vecs[3].Free(sqlproc.Proc.Mp())
-			bat.Vecs[3] = vector.NewVec(entryType, batchResult.Mp)
-			return nil
+			return idx.scoreEntryBatch(sqlproc, &executor.Result{Batches: []*batch.Batch{bat}, Mp: sqlproc.Proc.Mp()},
+				columns, queryBytes, queryType, tblcfg.OrigFuncName, metricType, sqlproc.IndexReaderParam.GetDistRange(), storageTopK)
 		},
 	})
 	if err != nil {
@@ -308,21 +253,15 @@ func (idx *IvfflatSearchIndex[T]) storageDistanceRange(
 		return nil, false, true, nil
 	}
 
-	lower, hasLower, lowerNull, err := vectorDistanceBound(
-		distRange.LowerBoundType, distRange.LowerBound)
+	b, err := parseDistanceBounds(distRange)
 	if err != nil {
 		return nil, false, false, err
 	}
-	upper, hasUpper, upperNull, err := vectorDistanceBound(
-		distRange.UpperBoundType, distRange.UpperBound)
-	if err != nil {
-		return nil, false, false, err
-	}
-	if lowerNull || upperNull || hasLower && math.IsNaN(lower) || hasUpper && math.IsNaN(upper) {
+	if b.null || b.hasLower && math.IsNaN(b.lower) || b.hasUpper && math.IsNaN(b.upper) {
 		return nil, true, true, nil
 	}
 
-	if hasLower || (hasUpper && idx.QuantMul != 0 && idx.QuantMul != 1) {
+	if b.hasLower || (b.hasUpper && idx.QuantMul != 0 && idx.QuantMul != 1) {
 		return nil, false, false, nil
 	}
 
@@ -330,10 +269,30 @@ func (idx *IvfflatSearchIndex[T]) storageDistanceRange(
 		LowerBoundType: distRange.LowerBoundType,
 		UpperBoundType: distRange.UpperBoundType,
 	}
-	if hasUpper {
-		converted.UpperBound = ivfFloat64Expr(upper)
+	if b.hasUpper {
+		converted.UpperBound = ivfFloat64Expr(b.upper)
 	}
 	return converted, false, true, nil
+}
+
+// distanceBounds are the folded bounds of a distance range. null is set when either
+// bound is NULL, which selects no row.
+type distanceBounds struct {
+	lower, upper       float64
+	hasLower, hasUpper bool
+	null               bool
+}
+
+func parseDistanceBounds(distRange *plan.DistRange) (b distanceBounds, err error) {
+	var lowerNull, upperNull bool
+	if b.lower, b.hasLower, lowerNull, err = vectorDistanceBound(distRange.LowerBoundType, distRange.LowerBound); err != nil {
+		return distanceBounds{}, err
+	}
+	if b.upper, b.hasUpper, upperNull, err = vectorDistanceBound(distRange.UpperBoundType, distRange.UpperBound); err != nil {
+		return distanceBounds{}, err
+	}
+	b.null = lowerNull || upperNull
+	return b, nil
 }
 
 func ivfOrderFlag(param *plan.IndexReaderParam) plan.OrderBySpec_OrderByFlag {
@@ -486,6 +445,78 @@ func entryScanColumns(includeColumns []string) []string {
 	return columns
 }
 
+// entryTopParam returns the vector Top-N of an entries scan: the limit entries nearest
+// the query by the index's distance on the entry column (position 3), in flag order,
+// within storageRange.
+func entryTopParam(
+	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
+	queryBytes []byte, queryType plan.Type, limit uint, flag plan.OrderBySpec_OrderByFlag, storageRange *plan.DistRange,
+) (*plan.IndexReaderParam, error) {
+	orderExpr, err := ivfFuncExpr(sqlproc.GetContext(), metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
+		ivfColExpr(3, queryType), &plan.Expr{Typ: queryType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+			Value: &plan.Literal_VecVal{VecVal: string(queryBytes)}}}})
+	if err != nil {
+		return nil, err
+	}
+	return &plan.IndexReaderParam{
+		Limit:        ivfTopKLimitExpr(uint64(limit)),
+		OrderBy:      []*plan.OrderBySpec{{Flag: flag, Expr: orderExpr}},
+		OrigFuncName: tblcfg.OrigFuncName,
+		DistRange:    storageRange,
+	}, nil
+}
+
+// scoreEntryBatch gives the batch of res, a batch of columns, its distance to the query
+// unless a storage Top-N appended it as a last vector, keeps the rows within distRange,
+// and empties the entry column. storageDistance requires the appended distance.
+func (idx *IvfflatSearchIndex[T]) scoreEntryBatch(
+	proc *sqlexec.SqlProcess, res *executor.Result, columns []string, queryBytes []byte, queryType plan.Type,
+	origFuncName string, metricType metric.MetricType, distRange *plan.DistRange, storageDistance bool,
+) error {
+	bat := res.Batches[0]
+	hasDistance := len(bat.Vecs) == len(columns)+1
+	if storageDistance && !hasDistance {
+		return moerr.NewInternalErrorNoCtxf(
+			"ivfflat storage Top-K returned %d vectors, expected %d", len(bat.Vecs), len(columns)+1)
+	}
+	var loadedColumns []int
+	if hasDistance && bat.RowCount() != 0 {
+		// Storage Top-K may omit the embedding after scoring. Only that
+		// slot may be empty; scalar and distance columns must stay aligned.
+		if bat.Vecs[3].Length() == 0 {
+			loadedColumns = make([]int, 0, len(bat.Vecs)-1)
+		}
+		for pos, vec := range bat.Vecs {
+			if pos == 3 && loadedColumns != nil {
+				continue
+			}
+			if vec.Length() != bat.RowCount() {
+				return moerr.NewInternalErrorNoCtxf("ivfflat storage Top-K column %d has %d rows, expected %d", pos, vec.Length(), bat.RowCount())
+			}
+			if loadedColumns != nil {
+				loadedColumns = append(loadedColumns, pos)
+			}
+		}
+	}
+	if !hasDistance {
+		if err := appendEntryDistances(proc, res, queryBytes, queryType, metric.MetricTypeToDistFuncName[metricType]); err != nil {
+			return err
+		}
+	}
+	if err := idx.filterEntryDistanceRange(res, distRange, origFuncName, metricType, loadedColumns, res.Mp); err != nil {
+		return err
+	}
+	// Distance and exact filters have consumed the high-width entry vector.
+	// Keep a typed empty slot for batch alignment, but do not retain/copy
+	// embeddings in the bounded Top-K accumulator.
+	for _, b := range res.Batches {
+		entryType := *b.Vecs[3].GetType()
+		b.Vecs[3].Free(res.Mp)
+		b.Vecs[3] = vector.NewVec(entryType, res.Mp)
+	}
+	return nil
+}
+
 func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	res *executor.Result,
 	distRange *plan.DistRange,
@@ -497,15 +528,11 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	if distRange == nil || res == nil {
 		return nil
 	}
-	lower, hasLower, lowerNull, err := vectorDistanceBound(distRange.LowerBoundType, distRange.LowerBound)
+	b, err := parseDistanceBounds(distRange)
 	if err != nil {
 		return err
 	}
-	upper, hasUpper, upperNull, err := vectorDistanceBound(distRange.UpperBoundType, distRange.UpperBound)
-	if err != nil {
-		return err
-	}
-	if lowerNull || upperNull {
+	if b.null {
 		// `distance < NULL` is UNKNOWN for every row, so the predicate selects nothing.
 		// The range is the sole consumer of the peeled predicate, so the empty set has
 		// to be produced here; before the bound was pushed, the residual filter did it.
@@ -516,7 +543,7 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 		}
 		return nil
 	}
-	if !hasLower && !hasUpper {
+	if !b.hasLower && !b.hasUpper {
 		return nil
 	}
 	// This is the EXACT source-domain post-filter: the planner peeled the original distance predicate,
@@ -544,7 +571,7 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 			}
 			distance := vector.GetFixedAtNoTypeCheck[float64](distVec, row)
 			distance = idx.scoreFromQuantized(distance, origFuncName, metricType)
-			if vectorDistanceInRange(distance, distRange, lower, hasLower, upper, hasUpper) {
+			if vectorDistanceInRange(distance, distRange, b.lower, b.hasLower, b.upper, b.hasUpper) {
 				keep.Add(uint64(row))
 			}
 		}

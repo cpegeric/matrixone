@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -60,6 +61,29 @@ func (s *planSearchGeneration) release() {
 		s.proc.Cancel(nil)
 	}
 	s.proc, s.snapshot, s.route, s.search = nil, nil, nil, nil
+}
+
+// newExactMembership builds the exact membership filter of keys, primary keys of type
+// pkType, reserving its memory through the CN memory admission: a bitset for integer
+// keys, a key set otherwise.
+func newExactMembership(proc *process.Process, keys *keycodec.KeyPayload, pkType types.Type) (docfilter.MembershipFilter, error) {
+	admission := docfilter.AdmissionForService(proc.GetService())
+	if !docfilter.SupportsBitset(keys.Type()) {
+		return docfilter.NewExactKeys(proc.Ctx, keys, pkType, admission)
+	}
+	payload, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
+	if err != nil {
+		return nil, err
+	}
+	filter, err := docfilter.NewWithMemoryAdmission(payload, admission)
+	if err != nil {
+		return nil, err
+	}
+	if !filter.Exact() {
+		filter.Free()
+		return nil, moerr.NewInvalidStateNoCtx("integer membership domain is not exact")
+	}
+	return filter, nil
 }
 
 // NewPlanReaders creates PRE readers within one logical CN partition, retaining
@@ -128,22 +152,8 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 	session := &planSearchGeneration{proc: proc.NewContextChildProc(0), snapshot: proc.GetTxnOperator(), parallelism: int32(parallelism)}
 	session.refs.Store(1) // construction owns one reference until all readers exist
 	defer session.release()
-	if docfilter.SupportsBitset(keys.Type()) && keys.Rows() > 0 {
-		admission := docfilter.AdmissionForService(proc.GetService())
-		payload, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
-		if err != nil {
-			return nil, err
-		}
-		session.membership, err = docfilter.NewWithMemoryAdmission(payload, admission)
-		if err != nil {
-			return nil, err
-		}
-		if !session.membership.Exact() {
-			return nil, moerr.NewInvalidStateNoCtx("integer PRE domain is not exact")
-		}
-	} else if keys.Rows() > 0 {
-		session.membership, err = docfilter.NewExactKeys(proc.Ctx, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ), docfilter.AdmissionForService(proc.GetService()))
-		if err != nil {
+	if keys.Rows() > 0 {
+		if session.membership, err = newExactMembership(proc, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ)); err != nil {
 			return nil, err
 		}
 	}

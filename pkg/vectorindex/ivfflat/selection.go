@@ -383,17 +383,8 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	// Top-N applies: an ascending order and a range it supports.
 	var top *plan.IndexReaderParam
 	if rangeSupported && !desc {
-		orderExpr, exprErr := ivfFuncExpr(sqlproc.GetContext(), metric.MetricTypeToDistFuncName[metricType],
-			ivfColExpr(3, queryType), &plan.Expr{Typ: queryType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_VecVal{VecVal: string(queryBytes)}}}})
-		if exprErr != nil {
-			return res, exprErr
-		}
-		top = &plan.IndexReaderParam{
-			Limit:        ivfTopKLimitExpr(uint64(limit)),
-			OrderBy:      []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC, Expr: orderExpr}},
-			OrigFuncName: tblcfg.OrigFuncName,
-			DistRange:    storageRange,
+		if top, err = entryTopParam(sqlproc, idxcfg, tblcfg, queryBytes, queryType, limit, plan.OrderBySpec_ASC, storageRange); err != nil {
+			return res, err
 		}
 	}
 
@@ -488,30 +479,10 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	// its last vector, then applies the distance range.
 	score := func(proc *sqlexec.SqlProcess, bat *batch.Batch, out *executor.Result) error {
 		scored := executor.Result{Batches: []*batch.Batch{bat}, Mp: mp}
-		var loadedColumns []int
-		if len(bat.Vecs) == len(columns)+1 {
-			if bat.RowCount() != 0 && bat.Vecs[3].Length() == 0 {
-				loadedColumns = make([]int, 0, len(bat.Vecs)-1)
-				for pos := range bat.Vecs {
-					if pos != 3 {
-						loadedColumns = append(loadedColumns, pos)
-					}
-				}
-			}
-		} else if err := appendEntryDistances(proc, &scored, queryBytes, queryType,
-			metric.MetricTypeToDistFuncName[metricType]); err != nil {
+		if err := idx.scoreEntryBatch(proc, &scored, columns, queryBytes, queryType, tblcfg.OrigFuncName,
+			metricType, sqlproc.IndexReaderParam.GetDistRange(), false); err != nil {
 			scored.Close()
 			return err
-		}
-		if err := idx.filterEntryDistanceRange(&scored, sqlproc.IndexReaderParam.GetDistRange(),
-			tblcfg.OrigFuncName, metricType, loadedColumns, mp); err != nil {
-			scored.Close()
-			return err
-		}
-		for _, b := range scored.Batches {
-			entryType := *b.Vecs[3].GetType()
-			b.Vecs[3].Free(mp)
-			b.Vecs[3] = vector.NewVec(entryType, mp)
 		}
 		out.Batches = append(out.Batches, scored.Batches...)
 		if resultRowCount(out.Batches) > 2*int(limit) {
