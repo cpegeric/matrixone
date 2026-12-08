@@ -363,10 +363,6 @@ type RuntimeConfig struct {
 	// ExactThreshold, when non-zero, is the largest MembershipCount an HNSW search scans
 	// instead of traversing the graph.
 	ExactThreshold uint64
-	// ExactAllLists, on an IVF-Flat search that reads its entries through a relation
-	// scanner, reads every list of the index version in one round with the pushed-down
-	// filters: an exact search over the entries that pass them.
-	ExactAllLists bool
 	// FilterSelection, when non-nil on an IVF-Flat search, makes the first round select
 	// the entries that pass the pushed-down filters and decide between an exact search over
 	// them and the rounds of the index search. The search records the count and the
@@ -416,10 +412,8 @@ type RuntimeConfig struct {
 	// the caller. Value fields such as SearchRoundLimit are
 	// copied into Search and do not propagate caller-visible mutations back out.
 	RequestedIncludeColumns []string
-	PushdownFilterSQL       string
-	// PushdownFilters is the typed INDEX_SEARCH_SCAN equivalent of
-	// PushdownFilterSQL. Expressions are already rebound to entries-table
-	// columns and are applied before the physical round top-k.
+	// PushdownFilters are expressions rebound to entries-table columns, applied before
+	// the physical round top-k.
 	PushdownFilters  []*plan.Expr
 	IncludeResult    *IvfIncludeResult
 	TargetRows       uint

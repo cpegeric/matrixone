@@ -16,9 +16,11 @@ package ivfflat
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -68,46 +70,6 @@ func mockRawQuantizeMetadataResult(m *mpool.MPool) executor.Result {
 	bat.Vecs[1] = valVec
 	bat.SetRowCount(3)
 	return executor.Result{Mp: m, Batches: []*batch.Batch{bat}}
-}
-
-func TestLoadQuantizeBounds(t *testing.T) {
-	defer func() { runSql = sqlexec.RunSql }()
-
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	var tblcfg vectorindex.IndexTableConfig
-
-	const qmin, qmax = -2.0, 6.0
-
-	// both bounds present → params derived per element type
-	runSql = func(_ *sqlexec.SqlProcess, _ string) (executor.Result, error) {
-		return mockQuantizeBoundsResult(m, qmin, qmax), nil
-	}
-	for _, vt := range []types.T{types.T_array_int8, types.T_array_uint8} {
-		idx := &IvfflatSearchIndex[float32]{QuantMul: 1, QuantAdd: 0}
-		require.NoError(t, idx.loadQuantizeBounds(sqlproc, tblcfg, vt))
-
-		wantMul, wantAdd := quantizer.Int8Params(qmin, qmax)
-		if vt == types.T_array_uint8 {
-			wantMul, wantAdd = quantizer.Uint8Params(qmin, qmax)
-		}
-		require.Equal(t, wantMul, idx.QuantMul)
-		require.Equal(t, wantAdd, idx.QuantAdd)
-	}
-
-	// bounds absent → params left at identity (1,0)
-	runSql = func(_ *sqlexec.SqlProcess, _ string) (executor.Result, error) {
-		return executor.Result{}, nil
-	}
-	idx := &IvfflatSearchIndex[float32]{QuantMul: 1, QuantAdd: 0}
-	require.NoError(t, idx.loadQuantizeBounds(sqlproc, tblcfg, types.T_array_int8))
-	require.Equal(t, 1.0, idx.QuantMul)
-	require.Equal(t, 0.0, idx.QuantAdd)
-
-	// sql error propagates
-	runSql = mock_runSql_parser_error
-	require.Error(t, (&IvfflatSearchIndex[float32]{}).loadQuantizeBounds(sqlproc, tblcfg, types.T_array_int8))
 }
 
 func TestLoadQuantizeBoundsDirectScanCarriesTypedFilter(t *testing.T) {
@@ -174,7 +136,7 @@ func TestDirectCentroidLoadFeedsRankAndProbeSearch(t *testing.T) {
 	ranked, err := idx.rankCentroids(sqlproc, []float32{0, 0}, idxcfg)
 	require.NoError(t, err)
 	require.Equal(t, []int64{0}, ranked)
-	probed, err := idx.findCentroids(sqlproc, []float32{0, 0}, idxcfg, 4, 1)
+	probed, err := idx.probeCentroids(sqlproc, []float32{0, 0}, 4, idxcfg.Ivfflat.Lists)
 	require.NoError(t, err)
 	require.Equal(t, []int64{0}, probed)
 }
@@ -212,9 +174,6 @@ func TestCentroidAndExactSearchHelpersHandleBoundaryStates(t *testing.T) {
 	ranked, err := idx.rankCentroids(nil, []float32{1, 2}, idxcfg)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, ranked)
-	probed, err := idx.findCentroids(nil, []float32{1, 2}, idxcfg, 3, 1)
-	require.NoError(t, err)
-	require.Equal(t, []int64{1}, probed)
 
 	cursor := &vectorindex.IvfSearchCursor{}
 	require.Nil(t, buildActiveCentroidIDs(cursor, 2))
@@ -226,19 +185,6 @@ func TestCentroidAndExactSearchHelpersHandleBoundaryStates(t *testing.T) {
 	require.Nil(t, buildActiveCentroidIDs(cursor, 2))
 	require.True(t, cursor.Exhausted)
 
-	keys, distances, data, nulls := sortAndLimitExactResults(
-		[]any{int64(3), int64(1), int64(2)}, []float64{3, 1, 2}, []string{"payload"},
-		map[string][]any{"payload": {"c", "a", "b"}}, map[string][]bool{"payload": {false, true, false}}, 2)
-	require.Equal(t, []any{int64(1), int64(2)}, keys)
-	require.Equal(t, []float64{1, 2}, distances)
-	require.Equal(t, []any{"a", "b"}, data["payload"])
-	require.Equal(t, []bool{true, false}, nulls["payload"])
-
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	require.Equal(t, uint(3), exactResultLimit(sqlproc, 3))
-	sqlproc.IndexReaderParam = &plan.IndexReaderParam{Limit: ivfUint64Expr(9)}
-	require.Equal(t, uint(9), exactResultLimit(sqlproc, 3))
 }
 
 func TestIvfflatSearchLifecycleWrappers(t *testing.T) {
@@ -337,159 +283,6 @@ func TestScoreFromQuantized(t *testing.T) {
 	require.InDelta(t, sourceSq, gotSq, 1e-6)
 }
 
-func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
-	query := []float32{-2.25, 0.5, 3.75}
-	mul, add := 10.0, -3.0
-
-	tests := []struct {
-		name       string
-		vectorType types.T
-		quantMul   float64
-		quantAdd   float64
-		decoder    string
-		payload    string
-	}{
-		{
-			name:       "bf16",
-			vectorType: types.T_array_bf16,
-			decoder:    "vecbf16_from_base64",
-			payload:    types.ArrayToBase64(types.Float32ToBF16Slice(query)),
-		},
-		{
-			name:       "float16",
-			vectorType: types.T_array_float16,
-			decoder:    "vecf16_from_base64",
-			payload:    types.ArrayToBase64(types.Float32ToFloat16Slice(query)),
-		},
-		{
-			name:       "int8 narrow",
-			vectorType: types.T_array_int8,
-			quantMul:   1,
-			decoder:    "vecint8_from_base64",
-			payload:    types.ArrayToBase64(quantizer.ApplyInt8(query, 1, 0)),
-		},
-		{
-			name:       "uint8 narrow",
-			vectorType: types.T_array_uint8,
-			quantMul:   1,
-			decoder:    "vecuint8_from_base64",
-			payload:    types.ArrayToBase64(quantizer.ApplyUint8(query, 1, 0)),
-		},
-		{
-			name:       "int8 quantized f32 or f64 base",
-			vectorType: types.T_array_int8,
-			quantMul:   mul,
-			quantAdd:   add,
-			decoder:    "vecint8_from_base64",
-			payload:    types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add)),
-		},
-		{
-			name:       "uint8 quantized f32 or f64 base",
-			vectorType: types.T_array_uint8,
-			quantMul:   mul,
-			quantAdd:   add,
-			decoder:    "vecuint8_from_base64",
-			payload:    types.ArrayToBase64(quantizer.ApplyUint8(query, mul, add)),
-		},
-	}
-
-	tblcfg := vectorindex.IndexTableConfig{DbName: "db", EntriesTable: "entries"}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			idxcfg := vectorindex.IndexConfig{}
-			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
-			idxcfg.Ivfflat.VectorType = int32(tc.vectorType)
-			idx := &IvfflatSearchIndex[float32]{QuantMul: tc.quantMul, QuantAdd: tc.quantAdd}
-			wantExpr := tc.decoder + "('" + tc.payload + "')"
-
-			roundSQL, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, []int64{1, 2}, 7, []string{"payload"}, "", 5)
-			require.NoError(t, err)
-			require.Contains(t, roundSQL, wantExpr)
-			require.NotContains(t, roundSQL, "vecf32_from_base64")
-
-			exactSQL, err := idx.buildExactSearchSQL(idxcfg, tblcfg, query, 7, "11,12", []string{"payload"}, "")
-			require.NoError(t, err)
-			require.Contains(t, exactSQL, wantExpr)
-			require.NotContains(t, exactSQL, "vecf32_from_base64")
-			require.Contains(t, exactSQL, "`__mo_index_pri_col` IN (11,12)")
-		})
-	}
-
-	idxcfg := vectorindex.IndexConfig{}
-	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
-	idxcfg.Ivfflat.VectorType = int32(types.T_array_float64)
-	idx64 := &IvfflatSearchIndex[float64]{}
-	f64SQL, err := idx64.buildSearchRoundSQL(idxcfg, tblcfg, []float64{1, 2}, []int64{1}, 7, nil, "", 2)
-	require.NoError(t, err)
-	require.Contains(t, f64SQL, "vecf64_from_base64")
-
-	_, err = (&IvfflatSearchIndex[float32]{}).entryQueryExpression(idxcfg, query)
-	require.ErrorContains(t, err, "cannot encode []float32 query for entries vector type VECF64")
-}
-
-func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing.T) {
-	oldRunSQL := runSql
-	defer func() { runSql = oldRunSQL }()
-
-	const (
-		mul = 10.0
-		add = -5.0
-	)
-	query := []float32{1, 2, 3}
-	var capturedSQL string
-
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
-	runSql = func(sqlproc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
-		capturedSQL = sql
-		bat := batch.NewWithSize(3)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), m)
-		bat.Vecs[1] = vector.NewVec(types.T_float64.ToType(), m)
-		bat.Vecs[2] = vector.NewVec(types.T_varchar.ToType(), m)
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(42), false, m))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(400), false, m))
-		require.NoError(t, vector.AppendBytes(bat.Vecs[2], []byte("covered"), false, m))
-		bat.SetRowCount(1)
-		return executor.Result{Mp: m, Batches: []*batch.Batch{bat}}, nil
-	}
-
-	idxcfg := vectorindex.IndexConfig{}
-	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
-	idxcfg.Ivfflat.VectorType = int32(types.T_array_int8)
-	tblcfg := vectorindex.IndexTableConfig{
-		DbName:         "db",
-		EntriesTable:   "entries",
-		IncludeColumns: []string{"payload"},
-	}
-	idx := &IvfflatSearchIndex[float32]{Version: 7, QuantMul: mul, QuantAdd: add}
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.ExactPkFilter = "42"
-	includeResult := &vectorindex.IvfIncludeResult{}
-	rt := vectorindex.RuntimeConfig{
-		Limit:                   3,
-		Probe:                   1,
-		OrigFuncName:            metric.DistFn_L2Distance,
-		RequestedIncludeColumns: []string{"payload"},
-		IncludeResult:           includeResult,
-		SearchCursor:            &vectorindex.IvfSearchCursor{},
-		SearchRoundLimit:        3,
-	}
-
-	keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, query, rt, 1)
-	require.NoError(t, err)
-	require.Equal(t, []any{int64(42)}, keys)
-	require.Len(t, distances, 1)
-	require.InDelta(t, 2.0, distances[0], 1e-9)
-	require.Equal(t, []any{[]byte("covered")}, includeResult.Data["payload"])
-
-	wantPayload := types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add))
-	require.Contains(t, capturedSQL, "vecint8_from_base64('"+wantPayload+"')")
-	require.NotContains(t, capturedSQL, "vecf32_from_base64")
-	require.Contains(t, capturedSQL, "`__mo_index_pri_col` IN (42)")
-	require.NotContains(t, capturedSQL, "ORDER BY vec_dist")
-	require.True(t, rt.SearchCursor.Exhausted)
-}
-
 // A session may ask for GPU mode on a build that has no GPU dispatch at all. The estimate must
 // follow the DISPATCH, not the request: a non-gpu build's NewBruteForceIndex ignores gpu_mode and
 // returns a CPU index, so reserving device bytes there leaves both arenas wrong -- device holding
@@ -529,4 +322,99 @@ func TestIvfflatPreloadFollowsTheDispatchNotTheSessionRequest(t *testing.T) {
 	host, device = f64.GetIndexSize()
 	require.Positive(t, host)
 	require.Zero(t, device, "float64 centroids stay on the CPU path whatever the session asks")
+}
+
+func TestLoadQuantizeBounds(t *testing.T) {
+	m := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
+	scanner := &scriptedRelationScanner{}
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.RelationScanner = scanner
+	tblcfg := vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "meta"}
+	const qmin, qmax = -2.0, 6.0
+
+	// Both bounds present: the parameters of each element type.
+	scanner.run = func(sqlexec.RelationScanRequest) executor.Result { return mockQuantizeBoundsResult(m, qmin, qmax) }
+	for _, vt := range []types.T{types.T_array_int8, types.T_array_uint8} {
+		idx := &IvfflatSearchIndex[float32]{QuantMul: 1}
+		require.NoError(t, idx.loadQuantizeBounds(sqlproc, tblcfg, vt))
+		wantMul, wantAdd := quantizer.Int8Params(qmin, qmax)
+		if vt == types.T_array_uint8 {
+			wantMul, wantAdd = quantizer.Uint8Params(qmin, qmax)
+		}
+		require.Equal(t, wantMul, idx.QuantMul)
+		require.Equal(t, wantAdd, idx.QuantAdd)
+	}
+
+	// Bounds absent: the identity parameters stay.
+	scanner.run = func(sqlexec.RelationScanRequest) executor.Result { return executor.Result{} }
+	idx := &IvfflatSearchIndex[float32]{QuantMul: 1}
+	require.NoError(t, idx.loadQuantizeBounds(sqlproc, tblcfg, types.T_array_int8))
+	require.Equal(t, 1.0, idx.QuantMul)
+	require.Equal(t, 0.0, idx.QuantAdd)
+
+	// A scan error is returned, and a process without a relation scanner fails.
+	scanner.fail = moerr.NewInternalErrorNoCtx("metadata scan failed")
+	require.ErrorContains(t, (&IvfflatSearchIndex[float32]{}).loadQuantizeBounds(sqlproc, tblcfg, types.T_array_int8), "metadata scan failed")
+	require.ErrorContains(t, (&IvfflatSearchIndex[float32]{}).loadQuantizeBounds(sqlexec.NewSqlProcess(proc), tblcfg, types.T_array_int8), "relation scanner")
+}
+
+// The query reaches storage in the entries' type, quantized with the index's transform.
+func TestEntryQueryBytesEncodesEachEntryType(t *testing.T) {
+	query := []float32{-2.25, 0.5, 3.75}
+	mul, add := 10.0, -3.0
+	for _, tc := range []struct {
+		name       string
+		vectorType types.T
+		quantMul   float64
+		quantAdd   float64
+		want       string
+	}{
+		{"bf16", types.T_array_bf16, 1, 0, types.ArrayToBase64(types.Float32ToBF16Slice(query))},
+		{"float16", types.T_array_float16, 1, 0, types.ArrayToBase64(types.Float32ToFloat16Slice(query))},
+		{"int8 narrow", types.T_array_int8, 1, 0, types.ArrayToBase64(quantizer.ApplyInt8(query, 1, 0))},
+		{"uint8 narrow", types.T_array_uint8, 1, 0, types.ArrayToBase64(quantizer.ApplyUint8(query, 1, 0))},
+		{"int8 quantized", types.T_array_int8, mul, add, types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add))},
+		{"uint8 quantized", types.T_array_uint8, mul, add, types.ArrayToBase64(quantizer.ApplyUint8(query, mul, add))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idxcfg := vectorindex.IndexConfig{}
+			idxcfg.Ivfflat.VectorType = int32(tc.vectorType)
+			got, _, err := (&IvfflatSearchIndex[float32]{QuantMul: tc.quantMul, QuantAdd: tc.quantAdd}).entryQueryBytes(idxcfg, query)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, base64.StdEncoding.EncodeToString(got))
+		})
+	}
+}
+
+// A quantized index searches with the quantized query and returns distances in source units.
+func TestQuantizedSearchRestoresSourceDistance(t *testing.T) {
+	const mul, add = 10.0, -5.0
+	query := []float32{1, 2, 3}
+	m := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
+	scanner := storageTopScanner(t, m, map[string]types.Type{"payload": types.T_varchar.ToType()},
+		storageRow{pk: 42, dist: 400, include: map[string]any{"payload": []byte("covered")}})
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.RelationScanner = scanner
+	sqlproc.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}}}
+
+	idxcfg := vectorindex.IndexConfig{}
+	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	idxcfg.Ivfflat.VectorType = int32(types.T_array_int8)
+	tblcfg := vectorindex.IndexTableConfig{DbName: "db", EntriesTable: "entries", IncludeColumns: []string{"payload"}}
+	includeResult := &vectorindex.IvfIncludeResult{}
+	keys, distances, err := (&IvfflatSearchIndex[float32]{Version: 7, QuantMul: mul, QuantAdd: add}).Search(sqlproc, idxcfg, tblcfg, query,
+		vectorindex.RuntimeConfig{Limit: 3, Probe: 1, OrigFuncName: metric.DistFn_L2Distance,
+			RequestedIncludeColumns: []string{"payload"}, IncludeResult: includeResult,
+			SearchCursor: &vectorindex.IvfSearchCursor{}, SearchRoundLimit: 3}, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(42)}, keys)
+	require.InDelta(t, 2.0, distances[0], 1e-9) // sqrt(400 / mul^2)
+	require.Equal(t, []any{[]byte("covered")}, includeResult.Data["payload"])
+
+	require.Len(t, scanner.requests, 1)
+	order := scanner.requests[0].IndexParam.OrderBy[0].Expr.GetF()
+	require.Equal(t, types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add)),
+		base64.StdEncoding.EncodeToString([]byte(order.Args[1].GetLit().GetVecVal())))
 }

@@ -15,15 +15,10 @@
 package ivfflat
 
 import (
-	"fmt"
-	"sort"
 	"strconv"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -39,13 +34,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
-// exactPkFilterThreshold controls when a small runtime membership set keeps
-// the exact all-centroid PRE path. Generated-SQL search represents that path as
-// "pk IN (...)"; relation search filters the same set before local Top-K.
-// Larger sets use the bounded docfilter path to avoid all-centroid scans.
-const exactPkFilterThreshold = 100
-
-var runSql = sqlexec.RunSql
+// exactMembershipScanKeys is the most keys a runtime membership set has for the search
+// to read every list and filter the entries by the set.
+const exactMembershipScanKeys = 100
 
 // Ivf search index struct to hold the usearch index
 type IvfflatSearchIndex[T types.RealNumbers] struct {
@@ -78,38 +69,25 @@ func (idx *IvfflatSearchIndex[T]) LoadCentroids(proc *sqlexec.SqlProcess, idxcfg
 
 	logutil.Infof("IVFFLAT START: Load Centroids")
 	defer logutil.Infof("IVFFLAT END: Load Centroids")
-	var res executor.Result
-	var err error
-	if proc != nil && proc.RelationScanner != nil {
-		versionCol := ivfColExpr(0, plan.Type{Id: int32(types.T_int64)})
-		filter, bindErr := ivfFuncExpr(proc.GetContext(), "=", versionCol, ivfInt64Expr(idxcfg.Ivfflat.Version))
-		if bindErr != nil {
-			return bindErr
-		}
-		res, err = proc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
-			Schema:         tblcfg.DbName,
-			Table:          tblcfg.IndexTable,
-			PartitionCount: 1,
-			Columns: []string{
-				catalog.SystemSI_IVFFLAT_TblCol_Centroids_version,
-				catalog.SystemSI_IVFFLAT_TblCol_Centroids_id,
-				catalog.SystemSI_IVFFLAT_TblCol_Centroids_centroid,
-			},
-			Filter: filter,
-		})
-	} else {
-		// Legacy table-function path retained only until INDEX_SEARCH_SCAN owns
-		// every IVF query shape.
-		sql := fmt.Sprintf(
-			"SELECT %s, %s FROM %s WHERE %s = %d",
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Centroids_id),
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Centroids_centroid),
-			sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.IndexTable),
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Centroids_version),
-			idxcfg.Ivfflat.Version,
-		)
-		res, err = runSql(proc, sql)
+	if proc == nil || proc.RelationScanner == nil {
+		return moerr.NewInternalErrorNoCtx("ivfflat centroids load needs a relation scanner")
 	}
+	versionCol := ivfColExpr(0, plan.Type{Id: int32(types.T_int64)})
+	filter, err := ivfFuncExpr(proc.GetContext(), "=", versionCol, ivfInt64Expr(idxcfg.Ivfflat.Version))
+	if err != nil {
+		return err
+	}
+	res, err := proc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
+		Schema:         tblcfg.DbName,
+		Table:          tblcfg.IndexTable,
+		PartitionCount: 1,
+		Columns: []string{
+			catalog.SystemSI_IVFFLAT_TblCol_Centroids_version,
+			catalog.SystemSI_IVFFLAT_TblCol_Centroids_id,
+			catalog.SystemSI_IVFFLAT_TblCol_Centroids_centroid,
+		},
+		Filter: filter,
+	})
 	if err != nil {
 		return err
 	}
@@ -121,11 +99,7 @@ func (idx *IvfflatSearchIndex[T]) LoadCentroids(proc *sqlexec.SqlProcess, idxcfg
 
 	ncenters := 0
 	centroids := make([][]T, idxcfg.Ivfflat.Lists)
-	idVecPos, centroidVecPos := 0, 1
-	if proc != nil && proc.RelationScanner != nil {
-		idVecPos = 1
-		centroidVecPos = 2
-	}
+	idVecPos, centroidVecPos := 1, 2
 	elemsz := res.Batches[0].Vecs[centroidVecPos].GetType().GetArrayElementSize()
 	for _, bat := range res.Batches {
 		faVec := bat.Vecs[centroidVecPos]
@@ -194,43 +168,34 @@ func (idx *IvfflatSearchIndex[T]) LoadIndex(proc *sqlexec.SqlProcess, idxcfg vec
 }
 
 func (idx *IvfflatSearchIndex[T]) loadQuantizeBounds(proc *sqlexec.SqlProcess, tblcfg vectorindex.IndexTableConfig, vt types.T) error {
-	// Fetch both trained bounds in one round-trip; the metadata table is
-	// small and this runs once per index load.
-	sql := fmt.Sprintf("SELECT `%s`, CAST(`%s` AS DOUBLE) FROM `%s`.`%s` WHERE `%s` IN ('%s', '%s')",
-		catalog.SystemSI_IVFFLAT_TblCol_Metadata_key, catalog.SystemSI_IVFFLAT_TblCol_Metadata_val,
-		tblcfg.DbName, tblcfg.MetadataTable, catalog.SystemSI_IVFFLAT_TblCol_Metadata_key,
-		catalog.SystemSI_IVFFLAT_Metadata_QuantizeMin, catalog.SystemSI_IVFFLAT_Metadata_QuantizeMax)
-	var res executor.Result
-	var err error
-	if proc != nil && proc.RelationScanner != nil {
-		keyType := plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-		minFilter, bindErr := ivfFuncExpr(proc.GetContext(), "=", ivfColExpr(0, keyType),
-			ivfStringExpr(catalog.SystemSI_IVFFLAT_Metadata_QuantizeMin))
-		if bindErr != nil {
-			return bindErr
-		}
-		maxFilter, bindErr := ivfFuncExpr(proc.GetContext(), "=", ivfColExpr(0, keyType),
-			ivfStringExpr(catalog.SystemSI_IVFFLAT_Metadata_QuantizeMax))
-		if bindErr != nil {
-			return bindErr
-		}
-		filter, bindErr := ivfFuncExpr(proc.GetContext(), "or", minFilter, maxFilter)
-		if bindErr != nil {
-			return bindErr
-		}
-		res, err = proc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
-			Schema:         tblcfg.DbName,
-			Table:          tblcfg.MetadataTable,
-			PartitionCount: 1,
-			Columns: []string{
-				catalog.SystemSI_IVFFLAT_TblCol_Metadata_key,
-				catalog.SystemSI_IVFFLAT_TblCol_Metadata_val,
-			},
-			Filter: filter,
-		})
-	} else {
-		res, err = runSql(proc, sql)
+	if proc == nil || proc.RelationScanner == nil {
+		return moerr.NewInternalErrorNoCtx("ivfflat quantization bounds load needs a relation scanner")
 	}
+	keyType := plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+	minFilter, err := ivfFuncExpr(proc.GetContext(), "=", ivfColExpr(0, keyType),
+		ivfStringExpr(catalog.SystemSI_IVFFLAT_Metadata_QuantizeMin))
+	if err != nil {
+		return err
+	}
+	maxFilter, err := ivfFuncExpr(proc.GetContext(), "=", ivfColExpr(0, keyType),
+		ivfStringExpr(catalog.SystemSI_IVFFLAT_Metadata_QuantizeMax))
+	if err != nil {
+		return err
+	}
+	filter, err := ivfFuncExpr(proc.GetContext(), "or", minFilter, maxFilter)
+	if err != nil {
+		return err
+	}
+	res, err := proc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
+		Schema:         tblcfg.DbName,
+		Table:          tblcfg.MetadataTable,
+		PartitionCount: 1,
+		Columns: []string{
+			catalog.SystemSI_IVFFLAT_TblCol_Metadata_key,
+			catalog.SystemSI_IVFFLAT_TblCol_Metadata_val,
+		},
+		Filter: filter,
+	})
 	if err != nil {
 		return err
 	}
@@ -356,85 +321,17 @@ func completeCentroidRanking(ids []int64, lists uint) []int64 {
 	return ranked
 }
 
-func (idx *IvfflatSearchIndex[T]) findCentroids(sqlproc *sqlexec.SqlProcess, query []T, idxcfg vectorindex.IndexConfig, probe uint, _ int64) ([]int64, error) {
-
-	if idx.Centroids == nil {
-		// empty index has id = 1
-		return []int64{1}, nil
-	}
-
-	if probe > idxcfg.Ivfflat.Lists {
-		probe = idxcfg.Ivfflat.Lists
-	}
-
-	return idx.probeCentroids(sqlproc, query, probe, idxcfg.Ivfflat.Lists)
-}
-
-/*
-prepare the runtime doc_id pushdown filter for pre-filtering.
-
-1. get the unique join keys from hashbuild
-2. for a very small key set, emit an exact "pk IN (...)" SQL filter and return
-3. otherwise build an exact doc_id membership filter directly from the keys
-
-There is no need to first intersect the keys with the selected centroids'
-entries. The reader only scans entries within the selected centroids, and an
-entry passes iff its PK is in the key set — so an exact filter built over the
-full key set yields the identical result as the (former) centroid-narrowed set.
-The old centroid-bloom narrowing only mattered to keep an approximate bloom
-filter small; with docfilter's exact integer set (cbitmap / Sorted64) it is a no-op,
-so the per-centroid bloom build/merge (and its preload path) has been removed.
-*/
-func (idx *IvfflatSearchIndex[T]) getBloomFilter(sqlproc *sqlexec.SqlProcess) error {
-	if sqlproc == nil || sqlproc.Proc == nil || sqlproc.IvfMembershipFilterObject != nil {
-		return nil
-	}
-	keys := sqlproc.IvfRuntimeFilterData
-	if keys == nil {
-		var err error
-		keys, err = sqlexec.WaitUniqueJoinKeys(sqlproc)
-		if err != nil {
-			return err
-		}
-		if keys == nil {
-			return nil
-		}
-		defer keys.Release()
-	}
-	sqlproc.ExactPkFilter = ""
-	sqlproc.IvfMembershipFilter = nil
-	if keys.Rows() == 0 {
-		return nil
-	}
-	if sqlproc.RelationScanner == nil && exactPkFilterThreshold > 0 && keys.Rows() <= uint64(exactPkFilterThreshold) {
-		exactPk, err := sqlexec.BuildExactPkFilterKeys(sqlproc.GetContext(), keys)
-		if err != nil {
-			return err
-		}
-		sqlproc.ExactPkFilter = exactPk
-		return nil
-	}
-	payload, err := docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.Proc.GetService()))
-	if err != nil {
-		return err
-	}
-	sqlproc.IvfMembershipFilter = payload
-	return nil
-}
-
-// exactRelationMembershipScan preserves the legacy PRE policy for small key
-// sets, where scanning every centroid and filtering before Top-K is bounded and
-// avoids under-filling selective queries. Larger sets use the approximate,
-// nprobe-bounded storage Top-K path.
-func exactRelationMembershipScan(sqlproc *sqlexec.SqlProcess) (exact, empty bool, err error) {
-	if sqlproc == nil || sqlproc.RelationScanner == nil || !sqlproc.IvfHasMembershipFilter {
-		return false, false, nil
+// exactRelationMembershipScan reports whether the search reads every list for a runtime
+// membership set of at most exactMembershipScanKeys keys, and whether the set is empty.
+func exactRelationMembershipScan(sqlproc *sqlexec.SqlProcess) (exact, empty bool) {
+	if !sqlproc.IvfHasMembershipFilter {
+		return false, false
 	}
 	rows := sqlproc.IvfRuntimeFilterData.Rows()
 	if rows == 0 {
-		return false, true, nil
+		return false, true
 	}
-	return exactPkFilterThreshold > 0 && rows <= uint64(exactPkFilterThreshold), false, nil
+	return rows <= exactMembershipScanKeys, false
 }
 
 func filterRequestedIncludeColumns(requested []string, configured []string) []string {
@@ -499,69 +396,6 @@ func buildActiveCentroidIDs(cursor *vectorindex.IvfSearchCursor, probe uint) []i
 	return cursor.RankedCentroidIDs[start:end]
 }
 
-// entryQueryExpression encodes the centroid-search query as a constant vector
-// with the exact type stored in the entries table. Narrow and quantized indexes
-// search f32 centroids, but their SQL re-rank must still use the narrow entry
-// type. int8/uint8 entries also require the trained affine transform.
-func (idx *IvfflatSearchIndex[T]) entryQueryExpression(
-	idxcfg vectorindex.IndexConfig,
-	query []T,
-) (string, error) {
-	vectorType := types.T(idxcfg.Ivfflat.VectorType)
-	if vectorType == 0 {
-		switch any(query).(type) {
-		case []float32:
-			vectorType = types.T_array_float32
-		case []float64:
-			vectorType = types.T_array_float64
-		}
-	}
-
-	switch vectorType {
-	case types.T_array_float32:
-		q, ok := any(query).([]float32)
-		if !ok {
-			break
-		}
-		return fmt.Sprintf("vecf32_from_base64('%s')", types.ArrayToBase64(q)), nil
-	case types.T_array_float64:
-		q, ok := any(query).([]float64)
-		if !ok {
-			break
-		}
-		return fmt.Sprintf("vecf64_from_base64('%s')", types.ArrayToBase64(q)), nil
-	case types.T_array_bf16:
-		q, ok := any(query).([]float32)
-		if !ok {
-			break
-		}
-		return fmt.Sprintf("vecbf16_from_base64('%s')", types.ArrayToBase64(types.Float32ToBF16Slice(q))), nil
-	case types.T_array_float16:
-		q, ok := any(query).([]float32)
-		if !ok {
-			break
-		}
-		return fmt.Sprintf("vecf16_from_base64('%s')", types.ArrayToBase64(types.Float32ToFloat16Slice(q))), nil
-	case types.T_array_int8:
-		q, ok := any(query).([]float32)
-		if !ok {
-			break
-		}
-		encoded := quantizer.ApplyInt8(q, idx.QuantMul, idx.QuantAdd)
-		return fmt.Sprintf("vecint8_from_base64('%s')", types.ArrayToBase64(encoded)), nil
-	case types.T_array_uint8:
-		q, ok := any(query).([]float32)
-		if !ok {
-			break
-		}
-		encoded := quantizer.ApplyUint8(q, idx.QuantMul, idx.QuantAdd)
-		return fmt.Sprintf("vecuint8_from_base64('%s')", types.ArrayToBase64(encoded)), nil
-	}
-
-	return "", moerr.NewInternalErrorNoCtx(fmt.Sprintf(
-		"ivfflat: cannot encode %T query for entries vector type %s", query, vectorType.String()))
-}
-
 // queryStorage returns how the index stores a query decoded to T.
 func (idx *IvfflatSearchIndex[T]) queryStorage(idxcfg vectorindex.IndexConfig) Storage {
 	_, f32 := any(*new(T)).(float32)
@@ -575,191 +409,9 @@ func (idx *IvfflatSearchIndex[T]) queryStorage(idxcfg vectorindex.IndexConfig) S
 	return Storage{F32: f32, Entry: entry, Mul: idx.QuantMul, Add: idx.QuantAdd}
 }
 
-func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
-	idxcfg vectorindex.IndexConfig,
-	tblcfg vectorindex.IndexTableConfig,
-	query []T,
-	activeCentroidIDs []int64,
-	version int64,
-	includeCols []string,
-	pushdownFilterSQL string,
-	roundLimit uint,
-) (string, error) {
-	inValues := make([]string, 0, len(activeCentroidIDs))
-	for _, c := range activeCentroidIDs {
-		inValues = append(inValues, strconv.FormatInt(c, 10))
-	}
-
-	queryExpr, err := idx.entryQueryExpression(idxcfg, query)
-	if err != nil {
-		return "", err
-	}
-	distExpr := fmt.Sprintf("%s(%s, %s) as vec_dist",
-		metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
-		queryExpr,
-	)
-
-	selectCols := []string{
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-		distExpr,
-	}
-	for _, col := range includeCols {
-		selectCols = append(selectCols, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+col))
-	}
-
-	sql := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %d AND %s IN (%s)",
-		strings.Join(selectCols, ", "),
-		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-		version,
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id),
-		strings.Join(inValues, ","),
-	)
-	if pushdownFilterSQL != "" {
-		// pushdownFilterSQL is produced by the optimizer's AST deparse path after
-		// column remap and validation, so this concatenation only stitches in
-		// controlled SQL emitted from bound plan expressions.
-		sql += " AND " + pushdownFilterSQL
-	}
-	sql += fmt.Sprintf(" ORDER BY vec_dist LIMIT %d", roundLimit)
-
-	return sql, nil
-}
-
-func (idx *IvfflatSearchIndex[T]) buildExactSearchSQL(
-	idxcfg vectorindex.IndexConfig,
-	tblcfg vectorindex.IndexTableConfig,
-	query []T,
-	version int64,
-	exactPkFilter string,
-	includeCols []string,
-	pushdownFilterSQL string,
-) (string, error) {
-	queryExpr, err := idx.entryQueryExpression(idxcfg, query)
-	if err != nil {
-		return "", err
-	}
-	distExpr := fmt.Sprintf("%s(%s, %s) as vec_dist",
-		metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
-		queryExpr,
-	)
-
-	selectCols := []string{
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-		distExpr,
-	}
-	for _, col := range includeCols {
-		selectCols = append(selectCols, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+col))
-	}
-
-	sql := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %d AND %s IN (%s)",
-		strings.Join(selectCols, ", "),
-		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-		version,
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-		exactPkFilter,
-	)
-	if pushdownFilterSQL != "" {
-		sql += " AND " + pushdownFilterSQL
-	}
-	return sql, nil
-}
-
-func sortAndLimitExactResults(
-	keys []any,
-	distances []float64,
-	includeCols []string,
-	includeData map[string][]any,
-	includeNulls map[string][]bool,
-	limit uint,
-) ([]any, []float64, map[string][]any, map[string][]bool) {
-	if len(keys) <= 1 {
-		if limit > 0 && len(keys) > int(limit) {
-			keys = keys[:limit]
-			distances = distances[:limit]
-			if includeData != nil {
-				for _, col := range includeCols {
-					includeData[col] = includeData[col][:limit]
-				}
-			}
-			if includeNulls != nil {
-				for _, col := range includeCols {
-					includeNulls[col] = includeNulls[col][:limit]
-				}
-			}
-		}
-		return keys, distances, includeData, includeNulls
-	}
-
-	order := make([]int, len(keys))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(i, j int) bool {
-		return distances[order[i]] < distances[order[j]]
-	})
-
-	if limit == 0 || limit > uint(len(order)) {
-		limit = uint(len(order))
-	}
-
-	sortedKeys := make([]any, 0, limit)
-	sortedDistances := make([]float64, 0, limit)
-	var sortedInclude map[string][]any
-	if includeData != nil {
-		sortedInclude = make(map[string][]any, len(includeCols))
-		for _, col := range includeCols {
-			sortedInclude[col] = make([]any, 0, limit)
-		}
-	}
-	var sortedNulls map[string][]bool
-	if includeNulls != nil {
-		sortedNulls = make(map[string][]bool, len(includeCols))
-		for _, col := range includeCols {
-			sortedNulls[col] = make([]bool, 0, limit)
-		}
-	}
-
-	for _, idx := range order[:limit] {
-		sortedKeys = append(sortedKeys, keys[idx])
-		sortedDistances = append(sortedDistances, distances[idx])
-		if sortedInclude != nil {
-			for _, col := range includeCols {
-				sortedInclude[col] = append(sortedInclude[col], includeData[col][idx])
-			}
-		}
-		if sortedNulls != nil {
-			for _, col := range includeCols {
-				sortedNulls[col] = append(sortedNulls[col], includeNulls[col][idx])
-			}
-		}
-	}
-
-	return sortedKeys, sortedDistances, sortedInclude, sortedNulls
-}
-
-func exactResultLimit(sqlproc *sqlexec.SqlProcess, fallback uint) uint {
-	limit := fallback
-	if sqlproc == nil || sqlproc.IndexReaderParam == nil || sqlproc.IndexReaderParam.GetLimit() == nil {
-		return limit
-	}
-	lit := sqlproc.IndexReaderParam.GetLimit().GetLit()
-	if lit == nil {
-		return limit
-	}
-	readerLimit := uint(lit.GetU64Val())
-	if readerLimit > limit {
-		limit = readerLimit
-	}
-	return limit
-}
-
-// Call usearch.Search
+// Search searches the lists of cursor's round, or every list, through the scan's relation
+// scanner: the entries that pass the pushed-down filters when the search selects them,
+// otherwise the entries of the lists in storage.
 func (idx *IvfflatSearchIndex[T]) Search(
 	sqlproc *sqlexec.SqlProcess,
 	idxcfg vectorindex.IndexConfig,
@@ -768,6 +420,9 @@ func (idx *IvfflatSearchIndex[T]) Search(
 	rt vectorindex.RuntimeConfig,
 	_ int64,
 ) (keys any, distances []float64, err error) {
+	if sqlproc == nil || sqlproc.RelationScanner == nil {
+		return nil, nil, moerr.NewInternalErrorNoCtx("ivfflat search needs a relation scanner")
+	}
 
 	// The cached table config describes the first load, but the distance function
 	// belongs to this request. Resolve it only in these by-value search configs.
@@ -776,7 +431,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 	}
 	tblcfg.OrigFuncName = rt.OrigFuncName
 
-	// usearch/cuvs and the entries SQL compute distances in float32, so a float64 base can hold a
+	// usearch/cuvs and the entries scan compute distances in float32, so a float64 base can hold a
 	// finite value whose distance overflows float32 and saturates to +/-Inf. Serving that would
 	// silently corrupt the value, Top-K order, and any outer predicate (#29040 / #29050), so fail
 	// fast. Named returns let one deferred check cover every return path; HasFloat64DistanceOverflow
@@ -792,359 +447,98 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		return nil, nil, err
 	}
 
-	if sqlproc != nil {
-		prevRuntimeFilterData := sqlproc.IvfRuntimeFilterData
-		prevMembershipFilter := sqlproc.IvfMembershipFilter
-		prevExactPkFilter := sqlproc.ExactPkFilter
-		sqlproc.IvfRuntimeFilterData = rt.RuntimeFilterData
-		defer func() {
-			sqlproc.IvfRuntimeFilterData = prevRuntimeFilterData
-			sqlproc.IvfMembershipFilter = prevMembershipFilter
-			sqlproc.ExactPkFilter = prevExactPkFilter
-		}()
+	prevRuntimeFilterData := sqlproc.IvfRuntimeFilterData
+	sqlproc.IvfRuntimeFilterData = rt.RuntimeFilterData
+	defer func() {
+		sqlproc.IvfRuntimeFilterData = prevRuntimeFilterData
+	}()
+
+	cursor := rt.SearchCursor
+	if cursor == nil {
+		cursor = &vectorindex.IvfSearchCursor{}
 	}
-
-	includeMode := rt.SearchCursor != nil ||
-		rt.IncludeResult != nil ||
-		len(rt.RequestedIncludeColumns) > 0 ||
-		rt.PushdownFilterSQL != "" ||
-		len(rt.PushdownFilters) > 0 ||
-		rt.SearchRoundLimit > 0
-
-	if includeMode {
-		cursor := rt.SearchCursor
-		if cursor == nil {
-			cursor = &vectorindex.IvfSearchCursor{}
-		}
-		if len(cursor.RankedCentroidIDs) == 0 && !rt.IvfRoutePrepared {
-			cursor.RankedCentroidIDs, err = idx.rankCentroids(sqlproc, query, idxcfg)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-
-		if rt.IvfPrepareRouteOnly {
-			return []any{}, []float64{}, nil
-		}
-		activeCentroidIDs := buildActiveCentroidIDs(cursor, rt.Probe)
-		if len(activeCentroidIDs) == 0 {
-			return []any{}, []float64{}, nil
-		}
-		cursor.Round++
-
-		roundLimit := rt.SearchRoundLimit
-		if roundLimit == 0 {
-			roundLimit = rt.Limit
-		}
-		if roundLimit == 0 {
-			roundLimit = 1
-		}
-
-		includeCols := filterRequestedIncludeColumns(rt.RequestedIncludeColumns, tblcfg.IncludeColumns)
-		if rt.IncludeResult != nil {
-			capacity := vectorindex.SearchResultPreallocate(uint64(roundLimit))
-			rt.IncludeResult.ColNames = append(rt.IncludeResult.ColNames[:0], includeCols...)
-			rt.IncludeResult.Data = make(map[string][]any, len(includeCols))
-			rt.IncludeResult.Nulls = make(map[string][]bool, len(includeCols))
-			for _, col := range includeCols {
-				rt.IncludeResult.Data[col] = make([]any, 0, capacity)
-				rt.IncludeResult.Nulls[col] = make([]bool, 0, capacity)
-			}
-		}
-
-		directExactMembership, emptyMembership, membershipErr := exactRelationMembershipScan(sqlproc)
-		if membershipErr != nil {
-			return nil, nil, membershipErr
-		}
-		if emptyMembership {
-			// The build side produced an exact empty set. Never interpret that as
-			// an absent filter and scan the index unrestricted.
-			return []any{}, []float64{}, nil
-		}
-		if auto := rt.FilterSelection; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
-			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
-			auto.Decided = true
-			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
-			if selectErr != nil {
-				return nil, nil, selectErr
-			}
-			if selected {
-				auto.Selection = selection
-				auto.Counted = true
-				auto.Count = selection.count
-				if selection.count == 0 {
-					searchAllLists(cursor)
-					return []any{}, []float64{}, nil
-				}
-			}
-		}
-		var selection *entrySelection
-		if rt.FilterSelection != nil {
-			selection, _ = rt.FilterSelection.Selection.(*entrySelection)
-		}
-		exactAllLists := directExactMembership ||
-			(rt.ExactAllLists || rt.FilterSelection != nil && rt.FilterSelection.Exact) &&
-				sqlproc != nil && sqlproc.RelationScanner != nil
-		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
-			if err = idx.getBloomFilter(sqlproc); err != nil {
-				return nil, nil, err
-			}
-		}
-
-		var sql string
-		var res executor.Result
-		if selection != nil {
-			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, rt.FilterSelection,
-				cursor, exactAllLists, includeCols, roundLimit)
-		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
-			scanCentroidIDs := activeCentroidIDs
-			if exactAllLists {
-				scanCentroidIDs = nil
-				searchAllLists(cursor)
-			}
-			res, err = idx.scanEntriesInDomain(
-				sqlproc,
-				idxcfg,
-				tblcfg,
-				query,
-				idx.Version,
-				scanCentroidIDs,
-				includeCols,
-				rt.PushdownFilters,
-				roundLimit,
-				exactAllLists,
-			)
-		} else if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-			sql, err = idx.buildExactSearchSQL(
-				idxcfg,
-				tblcfg,
-				query,
-				idx.Version,
-				sqlproc.ExactPkFilter,
-				includeCols,
-				rt.PushdownFilterSQL,
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			searchAllLists(cursor)
-		} else {
-			sql, err = idx.buildSearchRoundSQL(
-				idxcfg,
-				tblcfg,
-				query,
-				activeCentroidIDs,
-				idx.Version,
-				includeCols,
-				rt.PushdownFilterSQL,
-				roundLimit,
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if sqlproc == nil || sqlproc.RelationScanner == nil {
-			if err == nil {
-				res, err = runSql(sqlproc, sql)
-			}
-		}
-
+	if len(cursor.RankedCentroidIDs) == 0 && !rt.IvfRoutePrepared {
+		cursor.RankedCentroidIDs, err = idx.rankCentroids(sqlproc, query, idxcfg)
 		if err != nil {
 			return nil, nil, err
 		}
-		defer res.Close()
+	}
+	if rt.IvfPrepareRouteOnly {
+		return []any{}, []float64{}, nil
+	}
+	activeCentroidIDs := buildActiveCentroidIDs(cursor, rt.Probe)
+	if len(activeCentroidIDs) == 0 {
+		return []any{}, []float64{}, nil
+	}
+	cursor.Round++
 
-		if sql != "" && len(rt.BackgroundQueries) > 0 {
-			if len(res.LogicalPlan.Nodes) > 0 && len(res.LogicalPlan.Steps) > 0 {
-				rootID := res.LogicalPlan.Steps[0]
-				if int(rootID) < len(res.LogicalPlan.Nodes) && res.LogicalPlan.Nodes[rootID] != nil {
-					if res.LogicalPlan.Nodes[rootID].Stats == nil {
-						res.LogicalPlan.Nodes[rootID].Stats = &plan.Stats{}
-					}
-					res.LogicalPlan.Nodes[rootID].Stats.Sql = sql
-				}
-			}
-			rt.BackgroundQueries[0] = res.LogicalPlan
-		}
-
-		if len(res.Batches) == 0 {
-			return []any{}, []float64{}, nil
-		}
-
-		resultCap := 0
-		for _, bat := range res.Batches {
-			resultCap += bat.RowCount()
-		}
-		distances = make([]float64, 0, resultCap)
-		resid := make([]any, 0, resultCap)
-		for _, bat := range res.Batches {
-			distVec := bat.Vecs[1]
-			pkVec := bat.Vecs[0]
-			for i := 0; i < bat.RowCount(); i++ {
-				if distVec.IsNull(uint64(i)) {
-					continue
-				}
-
-				pk := vector.GetAny(pkVec, i, true)
-				resid = append(resid, pk)
-
-				dist := vector.GetFixedAtNoTypeCheck[float64](distVec, i)
-				dist = idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric))
-				distances = append(distances, dist)
-
-				if rt.IncludeResult != nil {
-					for j, col := range includeCols {
-						includeVec := bat.Vecs[2+j]
-						isNull := includeVec.IsNull(uint64(i))
-						rt.IncludeResult.Nulls[col] = append(rt.IncludeResult.Nulls[col], isNull)
-						if isNull {
-							rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], nil)
-							continue
-						}
-						rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], vector.GetAny(includeVec, i, true))
-					}
-				}
-			}
-		}
-
-		if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-			var sortedInclude map[string][]any
-			var sortedNulls map[string][]bool
-			exactLimit := exactResultLimit(sqlproc, roundLimit)
-			var includeData map[string][]any
-			var includeNulls map[string][]bool
-			if rt.IncludeResult != nil {
-				includeData = rt.IncludeResult.Data
-				includeNulls = rt.IncludeResult.Nulls
-			}
-			resid, distances, sortedInclude, sortedNulls = sortAndLimitExactResults(resid, distances, includeCols, includeData, includeNulls, exactLimit)
-			if rt.IncludeResult != nil {
-				rt.IncludeResult.Data = sortedInclude
-				rt.IncludeResult.Nulls = sortedNulls
-			}
-		}
-
-		return resid, distances, nil
+	roundLimit := rt.SearchRoundLimit
+	if roundLimit == 0 {
+		roundLimit = rt.Limit
+	}
+	if roundLimit == 0 {
+		roundLimit = 1
 	}
 
-	centroidsIDs, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
-	if err != nil {
-		return
-	}
-
-	var instr string
-	for i, c := range centroidsIDs {
-		if i > 0 {
-			instr += ","
+	includeCols := filterRequestedIncludeColumns(rt.RequestedIncludeColumns, tblcfg.IncludeColumns)
+	if rt.IncludeResult != nil {
+		capacity := vectorindex.SearchResultPreallocate(uint64(roundLimit))
+		rt.IncludeResult.ColNames = append(rt.IncludeResult.ColNames[:0], includeCols...)
+		rt.IncludeResult.Data = make(map[string][]any, len(includeCols))
+		rt.IncludeResult.Nulls = make(map[string][]bool, len(includeCols))
+		for _, col := range includeCols {
+			rt.IncludeResult.Data[col] = make([]any, 0, capacity)
+			rt.IncludeResult.Nulls[col] = make([]bool, 0, capacity)
 		}
-		instr += strconv.FormatInt(c, 10)
 	}
 
-	err = idx.getBloomFilter(sqlproc)
-	if err != nil {
-		return
+	exactMembership, emptyMembership := exactRelationMembershipScan(sqlproc)
+	if emptyMembership {
+		// The build side produced an exact empty set. Never interpret that as
+		// an absent filter and scan the index unrestricted.
+		return []any{}, []float64{}, nil
+	}
+	if req := rt.FilterSelection; req != nil && !req.Decided && len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
+		req.Decided = true
+		selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
+		if selectErr != nil {
+			return nil, nil, selectErr
+		}
+		if selected {
+			req.Selection = selection
+			req.Counted = true
+			req.Count = selection.count
+			if selection.count == 0 {
+				searchAllLists(cursor)
+				return []any{}, []float64{}, nil
+			}
+		}
 	}
 
-	var sql string
 	var res executor.Result
-	if sqlproc != nil && sqlproc.RelationScanner != nil {
-		res, err = idx.scanEntries(
-			sqlproc,
-			idxcfg,
-			tblcfg,
-			query,
-			idx.Version,
-			centroidsIDs,
-			nil,
-			rt.PushdownFilters,
-			rt.Limit,
-		)
+	if selection, _ := selectionOf(rt.FilterSelection); selection != nil {
+		res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, rt.FilterSelection,
+			cursor, false, includeCols, roundLimit)
 	} else {
-		// Re-rank distance. The ENTRY must stay a plain column so the ORDER BY
-		// index-param pushdown (readutil.SetIndexParam) can identify it — wrapping it
-		// in a CAST makes Args[0] a function and panics. The query must be a CONSTANT
-		// vec literal of the SAME (narrow) type as the entries, or the pushdown can't
-		// fold it and the pushed top-limit stays 0 ("top limit must be positive"). A
-		// cast of vecf32_from_base64(...) does NOT fold (vector casts aren't constant-
-		// folded), so for narrow entries quantize the f32 query to the entry type here
-		// and pass it via vec{bf16,f16,int8}_from_base64 — a STRICT decode that folds
-		// to a narrow literal, the narrow sibling of vecf32_from_base64. f32/f64 use
-		// their matching base64 decoders.
-		entryCol := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
-		queryExpr, queryErr := idx.entryQueryExpression(idxcfg, query)
-		if queryErr != nil {
-			return nil, nil, queryErr
+		scanCentroidIDs := activeCentroidIDs
+		if exactMembership {
+			scanCentroidIDs = nil
+			searchAllLists(cursor)
 		}
-
-		if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-			// Exact PK path: WaitUniqueJoinKeys converted small key set into ExactPkFilter.
-			// Query entries directly by pk list, skip centroid-based filtering.
-			//
-			// Do NOT add ORDER BY vec_dist / LIMIT here. Adding "ORDER BY vec_dist LIMIT k"
-			// makes the planner push the sort+limit INTO this entries Table Scan (EXPLAIN
-			// shows "Index Reader Param: Sort Key ... Limit: k" on the scan), which applies
-			// the LIMIT *before* the "pk IN (...)" / prefix_eq filter -- i.e. it turns our
-			// intended pre-filter into a POST-filter: it takes the global top-k by distance
-			// over ALL entries, then keeps only the candidates, so fewer than k matching rows
-			// survive (regressed vector_ivf_mode.sql). With no ORDER BY/LIMIT the scan stays
-			// a plain filtered read that returns the full candidate set; the downstream
-			// Node_SORT + LIMIT k does the ranking and truncation.
-			sql = fmt.Sprintf(
-				"SELECT %s, %s(%s, %s) as vec_dist FROM %s WHERE %s = %d AND %s IN (%s)",
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-				metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-				entryCol,
-				queryExpr,
-				sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-				idx.Version,
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-				sqlproc.ExactPkFilter,
-			)
-		} else {
-			sql = fmt.Sprintf(
-				"SELECT %s, %s(%s, %s) as vec_dist FROM %s WHERE %s = %d AND %s IN (%s) ORDER BY vec_dist LIMIT %d",
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-				metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-				entryCol,
-				queryExpr,
-				sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-				idx.Version,
-				sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id),
-				instr,
-				rt.Limit,
-			)
-		}
-		res, err = runSql(sqlproc, sql)
+		res, err = idx.scanEntriesInDomain(sqlproc, idxcfg, tblcfg, query, idx.Version,
+			scanCentroidIDs, includeCols, rt.PushdownFilters, roundLimit, exactMembership)
 	}
-
 	if err != nil {
-		return
+		return nil, nil, err
 	}
 	defer res.Close()
 
-	if sql != "" && len(rt.BackgroundQueries) > 0 {
-		if len(res.LogicalPlan.Nodes) > 0 && len(res.LogicalPlan.Steps) > 0 {
-			rootID := res.LogicalPlan.Steps[0]
-			if int(rootID) < len(res.LogicalPlan.Nodes) && res.LogicalPlan.Nodes[rootID] != nil {
-				if res.LogicalPlan.Nodes[rootID].Stats == nil {
-					res.LogicalPlan.Nodes[rootID].Stats = &plan.Stats{}
-				}
-				res.LogicalPlan.Nodes[rootID].Stats.Sql = sql
-			}
-		}
-		rt.BackgroundQueries[0] = res.LogicalPlan
+	resultCap := 0
+	for _, bat := range res.Batches {
+		resultCap += bat.RowCount()
 	}
-
-	resultCapacity := vectorindex.SearchResultPreallocate(uint64(rt.Limit))
-	distances = make([]float64, 0, resultCapacity)
-	resid := make([]any, 0, resultCapacity)
-
-	if len(res.Batches) == 0 {
-		return resid, distances, nil
-	}
-
+	distances = make([]float64, 0, resultCap)
+	resid := make([]any, 0, resultCap)
 	for _, bat := range res.Batches {
 		distVec := bat.Vecs[1]
 		pkVec := bat.Vecs[0]
@@ -1152,22 +546,33 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			if distVec.IsNull(uint64(i)) {
 				continue
 			}
-
-			pk := vector.GetAny(pkVec, i, true)
-			resid = append(resid, pk)
-
+			resid = append(resid, vector.GetAny(pkVec, i, true))
 			dist := vector.GetFixedAtNoTypeCheck[float64](distVec, i)
-			dist = idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric))
-			distances = append(distances, dist)
+			distances = append(distances, idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric)))
+			if rt.IncludeResult != nil {
+				for j, col := range includeCols {
+					includeVec := bat.Vecs[2+j]
+					isNull := includeVec.IsNull(uint64(i))
+					rt.IncludeResult.Nulls[col] = append(rt.IncludeResult.Nulls[col], isNull)
+					if isNull {
+						rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], nil)
+						continue
+					}
+					rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], vector.GetAny(includeVec, i, true))
+				}
+			}
 		}
 	}
-
-	if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-		exactLimit := exactResultLimit(sqlproc, rt.Limit)
-		resid, distances, _, _ = sortAndLimitExactResults(resid, distances, nil, nil, nil, exactLimit)
-	}
-
 	return resid, distances, nil
+}
+
+// selectionOf returns the selection req holds, or nil.
+func selectionOf(req *vectorindex.IvfFilterSelection) (*entrySelection, bool) {
+	if req == nil {
+		return nil, false
+	}
+	sel, ok := req.Selection.(*entrySelection)
+	return sel, ok
 }
 
 // scoreFromQuantized converts a raw distance the SQL entries query measured in

@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -57,6 +59,8 @@ import (
 type scriptedRelationScanner struct {
 	requests []sqlexec.RelationScanRequest
 	run      func(sqlexec.RelationScanRequest) executor.Result
+	// fail, when set, is returned by every scan.
+	fail error
 }
 
 func (s *scriptedRelationScanner) ScanRelation(req sqlexec.RelationScanRequest) (executor.Result, error) {
@@ -64,6 +68,9 @@ func (s *scriptedRelationScanner) ScanRelation(req sqlexec.RelationScanRequest) 
 		defer req.FilterHint.BF.Free()
 	}
 	s.requests = append(s.requests, req)
+	if s.fail != nil {
+		return executor.Result{}, s.fail
+	}
 	res := s.run(req)
 	if req.BatchTransform != nil {
 		for _, bat := range res.Batches {
@@ -369,17 +376,14 @@ func TestStorageTopKEligibility(t *testing.T) {
 	require.False(t, canUseFilteredStorageTopK(sqlproc, centroids, []*plan.Expr{ivfInt64Expr(1)}, 0, true))
 	require.False(t, canUseFilteredStorageTopK(sqlproc, centroids, []*plan.Expr{ivfInt64Expr(1)}, 1, false))
 
+	// An exact membership filter is applied in storage before the Top-K, required or not.
 	sqlproc.IvfHasMembershipFilter = true
-	require.False(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true))
-	require.False(t, canUseFilteredStorageTopK(sqlproc, centroids, []*plan.Expr{ivfInt64Expr(1)}, 1, true))
-	sqlproc.IvfMembershipFilter = []byte{1}
+	sqlproc.IvfMembershipFilterObject = exactTestMembership(t, proc, 1, 2)
 	require.True(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true))
+	require.False(t, canUseFilteredStorageTopK(sqlproc, centroids, []*plan.Expr{ivfInt64Expr(1)}, 1, true))
 	sqlproc.IvfMembershipFilterRequired = true
-	require.False(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true),
-		"required membership must be applied before bounded Top-K")
+	require.True(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true))
 	sqlproc.IvfMembershipFilterRequired = false
-	require.True(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true),
-		"optional membership retains the storage Top-K path")
 	sqlproc.IvfHasMembershipFilter = false
 	sqlproc.IndexReaderParam = &plan.IndexReaderParam{DistRange: &plan.DistRange{
 		LowerBoundType: plan.BoundType_INCLUSIVE,
@@ -514,7 +518,7 @@ func TestScanEntriesPushesDistanceRangeToStorageTopK(t *testing.T) {
 				require.False(t, req.PostFilterTopOnly)
 				require.Equal(t, metric.DistFn_L2Distance, req.IndexParam.OrigFuncName)
 				require.Equal(t, tc.upper, req.IndexParam.DistRange.UpperBound.GetLit().GetDval())
-				require.Equal(t, []byte{1}, req.FilterHint.MembershipFilterBytes)
+				require.NotNil(t, req.FilterHint.BF)
 				bat := batch.NewWithSize(len(req.Columns) + 1)
 				for pos := 0; pos < 3; pos++ {
 					bat.Vecs[pos] = vector.NewVec(types.T_int64.ToType(), mp)
@@ -539,7 +543,7 @@ func TestScanEntriesPushesDistanceRangeToStorageTopK(t *testing.T) {
 			sqlproc := sqlexec.NewSqlProcess(proc)
 			sqlproc.RelationScanner = scanner
 			sqlproc.IvfHasMembershipFilter = true
-			sqlproc.IvfMembershipFilter = []byte{1}
+			sqlproc.IvfMembershipFilterObject = exactTestMembership(t, proc, 7, 8)
 			sqlproc.IndexReaderParam = &plan.IndexReaderParam{DistRange: &plan.DistRange{
 				LowerBoundType: plan.BoundType_UNBOUNDED, UpperBoundType: plan.BoundType_INCLUSIVE,
 				UpperBound: ivfFloat64Expr(tc.upper),
@@ -806,42 +810,6 @@ func TestScanEntriesFailsClosedAtTopKBoundaries(t *testing.T) {
 	require.ErrorContains(t, err, "requires at least one centroid")
 }
 
-func TestRuntimeMembershipLowersToTypedSourcePkPredicate(t *testing.T) {
-	mp := mpool.MustNewZero()
-	keys := vector.NewVec(types.T_int32.ToType(), mp)
-	defer keys.Free(mp)
-	require.NoError(t, vector.AppendFixedList(keys, []int32{3, 4}, nil, mp))
-	data, err := keys.MarshalBinary()
-	require.NoError(t, err)
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
-
-	expr, err := ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, data),
-		ivfColExpr(2, plan.Type{Id: int32(types.T_int32)}))
-
-	require.NoError(t, err)
-	require.Equal(t, function.InFunctionName, expr.GetF().Func.ObjName)
-	require.Equal(t, int32(2), expr.GetF().Args[0].GetCol().ColPos)
-	require.Equal(t, int32(2), expr.GetF().Args[1].GetVec().Len)
-	require.Equal(t, data, expr.GetF().Args[1].GetVec().Data)
-	_, err = ivfRuntimeMembershipExpr(proc.Ctx, nil, nil)
-	require.ErrorContains(t, err, "runtime membership filter is empty")
-	testutil.AssertInvalidRuntimeKeys(t, []byte("not-a-vector"))
-
-	bitKeys := vector.NewVec(types.New(types.T_bit, 64, 0), mp)
-	defer bitKeys.Free(mp)
-	require.NoError(t, vector.AppendFixedList(bitKeys, []uint64{uint64(1) << 63, ^uint64(0)}, nil, mp))
-	bitData, err := bitKeys.MarshalBinary()
-	require.NoError(t, err)
-	bitExpr, err := ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, bitData),
-		ivfColExpr(2, plan.Type{Id: int32(types.T_bit)}))
-	require.NoError(t, err)
-	require.Equal(t, function.InFunctionName, bitExpr.GetF().Func.ObjName)
-	require.Equal(t, int32(types.T_bit), bitExpr.GetF().Args[0].Typ.Id)
-	require.Equal(t, int32(types.T_bit), bitExpr.GetF().Args[1].Typ.Id)
-	require.Equal(t, 2, int(bitExpr.GetF().Args[1].GetVec().Len))
-	require.Equal(t, bitData, bitExpr.GetF().Args[1].GetVec().Data)
-}
-
 func TestPlanReaderSortsAndBoundsCandidates(t *testing.T) {
 	r := &planReader{
 		spec:         &plan.IndexSearchScan{},
@@ -1039,14 +1007,6 @@ func TestRelationSearchBoundaryBranches(t *testing.T) {
 	_, typ, err := (&IvfflatSearchIndex[float64]{}).entryQueryBytes(vectorindex.IndexConfig{}, []float64{1, 2})
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_array_float64), typ.Id)
-
-	emptyKeys := vector.NewVec(types.T_int64.ToType(), mp)
-	emptyKeyData, err := emptyKeys.MarshalBinary()
-	require.NoError(t, err)
-	emptyKeys.Free(mp)
-	_, err = ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, emptyKeyData),
-		ivfColExpr(0, plan.Type{Id: int32(types.T_int64)}))
-	require.ErrorContains(t, err, "runtime membership filter is empty")
 
 	_, hasBound, _, err := vectorDistanceBound(plan.BoundType_UNBOUNDED, nil)
 	require.NoError(t, err)
@@ -2193,7 +2153,7 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 			require.False(t, req.PostFilterTopOnly)
 			require.NotNil(t, req.IndexParam.DistRange)
 			require.Equal(t, float64(3), req.IndexParam.DistRange.UpperBound.GetLit().GetDval())
-			require.NotEmpty(t, req.FilterHint.MembershipFilterBytes)
+			require.NotNil(t, req.FilterHint.BF)
 			filterFn := req.Filter.GetF()
 			require.NotNil(t, filterFn)
 			require.Equal(t, function.PrefixInFunctionName, filterFn.Func.ObjName)
@@ -2259,7 +2219,7 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 	}
 	membershipVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer membershipVec.Free(mp)
-	membershipValues := make([]int64, exactPkFilterThreshold+1)
+	membershipValues := make([]int64, exactMembershipScanKeys+1)
 	for i := range membershipValues {
 		membershipValues[i] = int64(i + 1)
 	}
@@ -2267,6 +2227,7 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 	membership, err := membershipVec.MarshalBinary()
 	require.NoError(t, err)
 	sqlproc.IvfHasMembershipFilter = true
+	sqlproc.IvfMembershipFilterObject = exactTestMembership(t, proc, membershipValues...)
 
 	for _, cachedFunction := range []string{metric.DistFn_L2Distance, metric.DistFn_L2sqDistance} {
 		cache.Cache.Remove(cacheKey)
@@ -2963,4 +2924,79 @@ func TestScanEntriesAllListsWithoutMembershipIsExactFilteredTopK(t *testing.T) {
 	require.NoError(t, err)
 	res.Close()
 	require.Len(t, scanner.requests, 1)
+}
+
+// scanEntries scans the entries of centroidIDs, not every list.
+func (idx *IvfflatSearchIndex[T]) scanEntries(
+	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
+	query []T, version int64, centroidIDs []int64, includeCols []string, filters []*plan.Expr, limit uint,
+) (executor.Result, error) {
+	return idx.scanEntriesInDomain(sqlproc, idxcfg, tblcfg, query, version, centroidIDs, includeCols, filters, limit, false)
+}
+
+// storageRow is one entries row a storageTopScanner returns: its key, the distance storage
+// computed, and its INCLUDE values by column name (nil for NULL).
+type storageRow struct {
+	pk      int64
+	dist    float64
+	include map[string]any
+}
+
+// storageTopScanner returns a relation scanner whose scans return rows as a storage Top-N
+// returns them: every requested column, the vector column empty, then the distance.
+// includeTypes gives the type of each INCLUDE column by name.
+func storageTopScanner(t *testing.T, mp *mpool.MPool, includeTypes map[string]types.Type, rows ...storageRow) *scriptedRelationScanner {
+	return &scriptedRelationScanner{run: func(req sqlexec.RelationScanRequest) executor.Result {
+		bat := batch.NewWithSize(len(req.Columns) + 1)
+		for i, name := range req.Columns {
+			switch {
+			case name == catalog.SystemSI_IVFFLAT_TblCol_Entries_entry:
+				bat.Vecs[i] = vector.NewVec(types.New(types.T_array_float32, 3, 0), mp)
+				continue
+			case name == catalog.CPrimaryKeyColName:
+				bat.Vecs[i] = vector.NewVec(types.T_varchar.ToType(), mp)
+			case strings.HasPrefix(name, catalog.SystemSI_IVFFLAT_IncludeColPrefix):
+				typ, ok := includeTypes[strings.TrimPrefix(name, catalog.SystemSI_IVFFLAT_IncludeColPrefix)]
+				require.True(t, ok, "unexpected include column %s", name)
+				bat.Vecs[i] = vector.NewVec(typ, mp)
+			default:
+				bat.Vecs[i] = vector.NewVec(types.T_int64.ToType(), mp)
+			}
+			for _, row := range rows {
+				var err error
+				switch {
+				case name == catalog.SystemSI_IVFFLAT_TblCol_Entries_pk:
+					err = vector.AppendFixed(bat.Vecs[i], row.pk, false, mp)
+				case name == catalog.CPrimaryKeyColName:
+					err = vector.AppendBytes(bat.Vecs[i], []byte("cpkey"), false, mp)
+				case strings.HasPrefix(name, catalog.SystemSI_IVFFLAT_IncludeColPrefix):
+					value := row.include[strings.TrimPrefix(name, catalog.SystemSI_IVFFLAT_IncludeColPrefix)]
+					err = vector.AppendAny(bat.Vecs[i], value, value == nil, mp)
+				default:
+					err = vector.AppendFixed(bat.Vecs[i], int64(0), false, mp)
+				}
+				require.NoError(t, err)
+			}
+		}
+		dist := vector.NewVec(types.T_float64.ToType(), mp)
+		for _, row := range rows {
+			require.NoError(t, vector.AppendFixed(dist, row.dist, false, mp))
+		}
+		bat.Vecs[len(req.Columns)] = dist
+		bat.SetRowCount(len(rows))
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
+	}}
+}
+
+// exactTestMembership returns an exact membership filter of int64 keys, freed with t.
+func exactTestMembership(t *testing.T, proc *process.Process, keys ...int64) docfilter.MembershipFilter {
+	vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	defer vec.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixedList(vec, keys, nil, proc.Mp()))
+	data, err := vec.MarshalBinary()
+	require.NoError(t, err)
+	filter, err := docfilter.NewExactKeys(proc.Ctx, testutil.RuntimeKeyPayload(t, data), types.T_int64.ToType(), nil)
+	require.NoError(t, err)
+	t.Cleanup(filter.Free)
+	return filter
 }

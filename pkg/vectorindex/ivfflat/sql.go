@@ -28,6 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
+var runSql = sqlexec.RunSql
+
 func versionSQL(tblcfg vectorindex.IndexTableConfig) string {
 	return fmt.Sprintf("SELECT CAST(%s AS BIGINT) FROM %s WHERE %s = 'version'",
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_val),

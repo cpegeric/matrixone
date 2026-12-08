@@ -68,8 +68,11 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 				require.NoError(t, err)
 				p.IvfMembershipFilterObject, err = docfilter.New(payload)
 				require.NoError(t, err)
-				defer p.IvfMembershipFilterObject.Free()
+			} else {
+				p.IvfMembershipFilterObject, err = docfilter.NewExactKeys(proc.Ctx, p.IvfRuntimeFilterData, typ.ToType(), nil)
+				require.NoError(t, err)
 			}
+			defer p.IvfMembershipFilterObject.Free()
 			if tc.desc {
 				p.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_DESC}}}
 			}
@@ -78,8 +81,8 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 			scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
 				require.Equal(t, fileservice.Policy(fileservice.SkipFullFilePreloads), req.ReadPolicy)
 				require.Equal(t, tc.desc, req.PostFilterTopOnly)
-				require.Equal(t, !tc.desc && (!tc.integer || tc.residual), req.FilterBeforeTopK)
-				require.Equal(t, tc.integer, req.FilterHint.BF != nil)
+				require.Equal(t, !tc.desc && tc.residual, req.FilterBeforeTopK)
+				require.NotNil(t, req.FilterHint.BF)
 				require.Empty(t, req.FilterHint.MembershipFilterBytes)
 				require.Len(t, req.BlockFilters, 1)
 				prefix := req.BlockFilters[0].GetF()
@@ -92,7 +95,7 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 				} else {
 					require.Equal(t, function.PrefixInFunctionName, prefix.Func.ObjName)
 				}
-				require.Equal(t, !tc.integer, expressionContainsFunction(req.Filter, "in"), "the exact domain is either BF or an exact expression")
+				require.False(t, expressionContainsFunction(req.Filter, "in"), "the exact domain is the BF hint")
 				return executor.Result{Mp: proc.Mp()}
 			}
 			var filters []*plan.Expr
