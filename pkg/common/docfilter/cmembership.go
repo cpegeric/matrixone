@@ -429,12 +429,9 @@ func (f *CSorted64Filter) taggedBytes() ([]byte, error) {
 
 const pagedBitmapPageBytes = int64(1) << (C.MO_PBITMAP_PAGE_BITS - 3)
 
-// croaringPageOverheadBytes is a CRoaring container's bytes besides its keys.
-const croaringPageOverheadBytes = 96
-
-// PagedBitmap collects integer keys without knowing their range: a 2^16-key page with
-// at least MO_PBITMAP_DENSE_KEYS keys is a bitmap, the keys of the other pages are kept
-// as 8-byte keys, so it holds at most about 8 bytes per key. Each call that allocates
+// PagedBitmap collects integer keys without knowing their range (cgo/pbitmap.h): a page
+// of 2^MO_PBITMAP_PAGE_BITS keys holds 16-bit offsets, or a bitmap from
+// MO_PBITMAP_DENSE_KEYS keys, and pages with few keys keep them as 8-byte keys. Each call that allocates
 // reserves, with admission, a budget beyond the memory held, and keeps only what it
 // holds after, until Free.
 type PagedBitmap struct {
@@ -510,12 +507,19 @@ func (p *PagedBitmap) Add(v *vector.Vector) error {
 	})
 }
 
-// Finalize sorts the keys for reads and merges; adding after it is allowed.
-func (p *PagedBitmap) Finalize() error {
-	return p.finalize()
+// Finish readies the keys for a merge; adding after it is allowed.
+func (p *PagedBitmap) Finish() error {
+	return p.finish()
 }
 
-// finalize compacts the keys for reads.
+// finish readies the bitmap for a merge, in its collector's own pipeline.
+func (p *PagedBitmap) finish() error {
+	return p.withBudget(func(budget C.uint64_t) C.int {
+		return C.mo_pbitmap_finish(p.ptr, budget)
+	})
+}
+
+// finalize makes the bitmap readable: it sorts the keys that have no page of their own.
 func (p *PagedBitmap) finalize() error {
 	return p.withBudget(func(budget C.uint64_t) C.int {
 		return C.mo_pbitmap_finalize(p.ptr, budget)
@@ -595,9 +599,8 @@ func (p *PagedBitmap) Keys() (*vector.Vector, func(), error) {
 }
 
 // Build returns the exact membership of the keys and their number: a cbitmap when its
-// span bitmap is no larger than a sorted64 array; else the paged bitmap itself when it
-// is no larger than a CRoaring bitmap or a sorted64 array; else the smaller of those,
-// filled from its keys. A bitmap without keys returns a nil filter.
+// span bitmap is no larger than a sorted64 array, else the paged bitmap itself. A
+// bitmap without keys returns a nil filter.
 func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (MembershipFilter, uint64, error) {
 	var lo, hi C.uint64_t
 	if !C.mo_pbitmap_range(p.ptr, &lo, &hi) {
@@ -634,70 +637,12 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	rng := integerRange{min: uint64(lo), max: uint64(hi), count: count}
-	roaringBytes, roaringOK := croaringBuildUpperBound(rng)
-	sortedBytes, sortedOK := csorted64BuildUpperBound(count)
-	if !sortedOK {
-		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: membership size overflow")
-	}
-	// A CRoaring bitmap holds about 2 bytes per key (array containers) or a page-sized
-	// bitmap container per dense page, plus a container per page; keep the paged bitmap
-	// when it is no larger than the one built instead.
-	pages := int64(C.mo_pbitmap_pages(p.ptr))
-	bufferKeys := int64(C.mo_pbitmap_buffer_keys(p.ptr))
-	roaringActual := min((int64(count)-bufferKeys)*2, pages*pagedBitmapPageBytes) + bufferKeys*2 +
-		(pages+int64(C.mo_pbitmap_buffer_pages(p.ptr)))*croaringPageOverheadBytes
-	useRoaring := roaringOK && roaringBytes < sortedBytes
-	alternative := sortedBytes
-	if useRoaring {
-		alternative = roaringActual
-	}
-	if p.bytes() <= alternative {
-		return p.membership(), count, nil
-	}
-	if useRoaring {
-		release, err := acquireMemory(admission, roaringBytes)
-		if err != nil {
-			return nil, 0, err
-		}
-		ptr := C.mo_croaring_create()
-		if ptr == nil {
-			if release != nil {
-				release()
-			}
-			return nil, 0, moerr.NewInternalErrorNoCtx("croaring: allocation failed")
-		}
-		filter := newCRoaringFilter(ptr, release)
-		if !C.mo_pbitmap_emit(p.ptr, ptr, nil, 0) {
-			filter.Free()
-			return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: croaring add failed")
-		}
-		C.mo_croaring_run_optimize(ptr)
-		return filter, count, nil
-	}
-	release, err := acquireMemory(admission, sortedBytes)
-	if err != nil {
-		return nil, 0, err
-	}
-	ptr := C.mo_sorted64_create(C.size_t(count))
-	if ptr == nil {
-		if release != nil {
-			release()
-		}
-		return nil, 0, moerr.NewInternalErrorNoCtx("sorted64: allocation failed")
-	}
-	filter := newCSorted64Filter(ptr, release)
-	if !C.mo_pbitmap_emit(p.ptr, nil, ptr, C.size_t(count)) {
-		filter.Free()
-		return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: sorted64 add failed")
-	}
-	C.mo_sorted64_finalize(ptr)
-	return filter, count, nil
+	return p.membership(), count, nil
 }
 
 // Merge adds the keys of others to p in one pass, reserving what p allocates, and
-// frees others. Finalizing each of others first, in its own pipeline, leaves the merge
-// a linear pass.
+// frees others. Each of others is finished first, as its collector does in its own
+// pipeline.
 func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
 	defer func() {
 		for _, o := range others {
@@ -708,7 +653,7 @@ func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
 		return nil
 	}
 	for _, o := range append(others, p) {
-		if err := o.finalize(); err != nil {
+		if err := o.finish(); err != nil {
 			return err
 		}
 	}
@@ -851,12 +796,13 @@ func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
 	return newCPagedBitmapFilter(ptr, nil), nil
 }
 
-// pagedBitmapLoadBytes is the C memory a payload rebuilds: its pages and the page table.
+// pagedBitmapLoadBytes bounds the C memory a payload rebuilds: its pages with their
+// segment size classes and page table, and its flat keys with their bucket index.
 func pagedBitmapLoadBytes(payload []byte) (int64, bool) {
-	if uint64(len(payload)) > uint64(math.MaxInt64/2) {
+	if uint64(len(payload)) > uint64(math.MaxInt64/4) {
 		return 0, false
 	}
-	return int64(len(payload)) * 2, true
+	return int64(len(payload))*4 + 64<<10, true
 }
 
 var _ CFilter = (*CPagedBitmapFilter)(nil)

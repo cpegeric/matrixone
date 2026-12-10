@@ -104,7 +104,7 @@ void test_shapes(void) {
         void *pb = build(k, n, 8192);
         check(pb, want, u, "shape");
         if (shape == 0) CHECK(mo_pbitmap_buffer_keys(pb) == 0 && mo_pbitmap_bytes(pb) < u, "dense is bitmaps");
-        if (shape == 1) CHECK(mo_pbitmap_pages(pb) == 0 && mo_pbitmap_bytes(pb) == u * 8, "lone keys are 8 bytes");
+        if (shape == 1) CHECK(mo_pbitmap_pages(pb) == 0 && mo_pbitmap_bytes(pb) <= u * 8 + 64 * 1024, "lone keys are 8 bytes");
         CHECK(mo_pbitmap_bytes(pb) <= u * 8 + 64 * 1024, "at most 8 bytes per key");
         mo_pbitmap_free(pb);
     }
@@ -170,8 +170,8 @@ void test_budget(void) {
     free(want);
 }
 
-// Merging finalized bitmaps of interleaved batches equals one bitmap of all keys; a merge
-// of an unfinalized bitmap is rejected; a refused merge leaves dst unchanged.
+// Merging finished bitmaps of interleaved batches equals one bitmap of all keys; a merge
+// refused for memory asks for more and completes when repeated with it.
 void test_merge(void) {
     printf("Testing merge...\n");
     const size_t n = 400000;
@@ -187,15 +187,17 @@ void test_merge(void) {
             CHECK(mo_pbitmap_add_fixed_from(parts[p], k + i, m * 8, 8, m, NULL, 0, 0, 0) == MO_PBITMAP_OK, "add");
         }
     }
-    CHECK(mo_pbitmap_merge(parts[0], parts[1], 0) == MO_PBITMAP_INVALID_INPUT, "unfinalized");
-    for (int p = 0; p < 4; p++) CHECK(mo_pbitmap_finalize(parts[p], 0) == MO_PBITMAP_OK, "finalize part");
-    uint64_t before = mo_pbitmap_bytes(parts[0]);
-    CHECK(mo_pbitmap_merge(parts[0], parts[1], before + 1) == MO_PBITMAP_BUDGET, "refused");
-    CHECK(mo_pbitmap_bytes(parts[0]) == before && mo_pbitmap_need(parts[0]) > before + 1, "unchanged");
-    CHECK(mo_pbitmap_merge(parts[0], parts[1], 0) == MO_PBITMAP_OK, "merge one");
-    CHECK(mo_pbitmap_merge_all(parts[0], parts + 1, 3, 0) == MO_PBITMAP_OK, "merge all, one twice");
+    for (int p = 0; p < 4; p++) CHECK(mo_pbitmap_finish(parts[p], 0) == MO_PBITMAP_OK, "finish part");
+    uint64_t budget = mo_pbitmap_bytes(parts[0]) + 1;
+    int s = mo_pbitmap_merge_all(parts[0], parts + 1, 3, budget);
+    CHECK(s == MO_PBITMAP_BUDGET && mo_pbitmap_need(parts[0]) > budget, "refused");
+    while (s == MO_PBITMAP_BUDGET) {
+        budget = mo_pbitmap_need(parts[0]);
+        s = mo_pbitmap_merge_all(parts[0], parts + 1, 3, budget);
+        CHECK(mo_pbitmap_bytes(parts[0]) <= budget, "within budget");
+    }
+    CHECK(s == MO_PBITMAP_OK, "merge all");
     for (int p = 1; p < 4; p++) mo_pbitmap_free(parts[p]);
-    CHECK(mo_pbitmap_finalize(parts[0], 0) == MO_PBITMAP_OK, "finalize");
     check(parts[0], want, u, "merge");
     mo_pbitmap_free(parts[0]);
     free(k);

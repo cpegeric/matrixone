@@ -206,7 +206,7 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 	}{
 		{name: "dense with duplicates", keys: dense, card: 50, want: &docfilter.CbitmapFilter{}},
 		{name: "few wide-range keys", keys: []int64{1, 1 << 40, 1 << 50}, card: 3, want: &docfilter.CPagedBitmapFilter{}},
-		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CRoaringFilter{}},
+		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CPagedBitmapFilter{}},
 		{name: "lone keys", keys: sparse, card: 200, want: &docfilter.CPagedBitmapFilter{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

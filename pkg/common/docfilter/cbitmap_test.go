@@ -419,7 +419,8 @@ func (a *peakMemoryAdmission) Release(bytes int64) int64 {
 }
 
 // The memory reserved stays within a step of the memory held: about 0.125 bytes per
-// key for dense keys and 8 bytes per key, plus the key buffer's growth, for lone keys.
+// key for dense keys and 8 bytes per key plus the flat keys' bucket index, plus the key
+// buffer's growth, for lone keys.
 func TestPagedBitmapReservationFollowsMemoryHeld(t *testing.T) {
 	mp := mpool.MustNewZero()
 	for _, tc := range []struct {
@@ -429,7 +430,7 @@ func TestPagedBitmapReservationFollowsMemoryHeld(t *testing.T) {
 		peakKey float64
 	}{
 		{"dense", func(i int) int64 { return int64(i) }, 0.2, 0.3},
-		{"lone", func(i int) int64 { return int64(i) << 20 }, 8, 24.5},
+		{"lone", func(i int) int64 { return int64(i) << 20 }, 8.1, 24.5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			admission := &peakMemoryAdmission{}

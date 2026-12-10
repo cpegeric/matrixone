@@ -40,9 +40,9 @@ func (c *KeyCollector) Add(src *vector.Vector) error {
 	return c.pages.Add(src)
 }
 
-// Finish sorts the keys for a merge, in the collector's own pipeline.
+// Finish readies the keys for a merge, in the collector's own pipeline.
 func (c *KeyCollector) Finish() error {
-	return c.pages.Finalize()
+	return c.pages.Finish()
 }
 
 // Merge adds the keys of others to c and frees them.
