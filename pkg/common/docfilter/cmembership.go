@@ -438,6 +438,7 @@ type PagedBitmap struct {
 	ptr       unsafe.Pointer
 	admission MemoryAdmission
 	reserved  int64
+	finished  bool // finished, or finalized, since the last Add
 }
 
 // NewPagedBitmap returns an empty paged bitmap.
@@ -471,11 +472,18 @@ func TestVectorInto(f MembershipFilter, v *vector.Vector, buf []uint8) []uint8 {
 const pagedBitmapStepBytes = int64(64 << 10)
 
 // withBudget runs call with a budget beyond the memory held, reserved with admission,
-// until it no longer stops for memory; each stop reserves what it asked for.
+// until it no longer stops for memory.
 func (p *PagedBitmap) withBudget(call func(budget C.uint64_t) C.int) error {
+	return p.withBudgetStep(pagedBitmapStepBytes, call)
+}
+
+// withBudgetStep is withBudget with a first step of step bytes beyond the memory held;
+// each stop reserves at least what it asked for and doubles the step, so a call that
+// keeps allocating repeats a bounded number of times.
+func (p *PagedBitmap) withBudgetStep(step int64, call func(budget C.uint64_t) C.int) error {
 	need := int64(0)
 	for {
-		budget := max(p.bytes()+pagedBitmapStepBytes, need)
+		budget := max(p.bytes()+step, need)
 		if err := p.reserve(budget - p.reserved); err != nil {
 			p.settle()
 			return err
@@ -487,6 +495,7 @@ func (p *PagedBitmap) withBudget(call func(budget C.uint64_t) C.int) error {
 			return nil
 		case C.MO_PBITMAP_BUDGET:
 			need = int64(C.mo_pbitmap_need(p.ptr))
+			step *= 2
 		default:
 			return moerr.NewInternalErrorNoCtxf("paged bitmap: failed with status %d", int(status))
 		}
@@ -500,6 +509,7 @@ func (p *PagedBitmap) Add(v *vector.Vector) error {
 	}
 	data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
 	next := C.size_t(0)
+	p.finished = false
 	return p.withBudget(func(budget C.uint64_t) C.int {
 		status := C.mo_pbitmap_add_fixed_from(p.ptr, data, length, width, nitem, nulls, nullLen, next, budget)
 		next = C.mo_pbitmap_next(p.ptr)
@@ -514,16 +524,23 @@ func (p *PagedBitmap) Finish() error {
 
 // finish readies the bitmap for a merge, in its collector's own pipeline.
 func (p *PagedBitmap) finish() error {
-	return p.withBudget(func(budget C.uint64_t) C.int {
+	if p.finished {
+		return nil
+	}
+	err := p.withBudget(func(budget C.uint64_t) C.int {
 		return C.mo_pbitmap_finish(p.ptr, budget)
 	})
+	p.finished = err == nil
+	return err
 }
 
 // finalize makes the bitmap readable: it sorts the keys that have no page of their own.
 func (p *PagedBitmap) finalize() error {
-	return p.withBudget(func(budget C.uint64_t) C.int {
+	err := p.withBudget(func(budget C.uint64_t) C.int {
 		return C.mo_pbitmap_finalize(p.ptr, budget)
 	})
+	p.finished = p.finished || err == nil
+	return err
 }
 
 func (p *PagedBitmap) reserve(bytes int64) error {
@@ -659,10 +676,13 @@ func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
 	}
 	srcs := (*[1 << 30]unsafe.Pointer)(C.malloc(C.size_t(len(others)) * C.size_t(unsafe.Sizeof(unsafe.Pointer(nil)))))[:len(others):len(others)]
 	defer C.free(unsafe.Pointer(&srcs[0]))
+	// A merge adds at most what the others hold.
+	step := pagedBitmapStepBytes
 	for i, o := range others {
 		srcs[i] = o.ptr
+		step += o.bytes()
 	}
-	return p.withBudget(func(budget C.uint64_t) C.int {
+	return p.withBudgetStep(step, func(budget C.uint64_t) C.int {
 		return C.mo_pbitmap_merge_all(p.ptr, &srcs[0], C.size_t(len(srcs)), budget)
 	})
 }

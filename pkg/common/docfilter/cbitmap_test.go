@@ -558,3 +558,33 @@ func TestTestVectorIntoReusesBuffer(t *testing.T) {
 		require.Len(t, TestVectorInto(f, pv, nil), len(probe))
 	}
 }
+
+// A merge of collectors holding disjoint dense pages reserves memory a few times, not
+// once per allocation step: each refused budget repeats the merge.
+func TestPagedBitmapMergeReservesOnce(t *testing.T) {
+	mp := mpool.MustNewZero()
+	admission := &recordingMemoryAdmission{grant: true}
+	parts := make([]*PagedBitmap, 12)
+	for c := range parts {
+		p, err := NewPagedBitmap(admission)
+		require.NoError(t, err)
+		for b := 0; b < 200; b++ {
+			values := make([]int64, 4096)
+			base := int64((c*200 + b) * 8192)
+			for i := range values {
+				values[i] = base + int64(i)*2
+			}
+			v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+			require.NoError(t, p.Add(v))
+			v.Free(mp)
+		}
+		require.NoError(t, p.Finish())
+		parts[c] = p
+	}
+	before := len(admission.acquired)
+	require.NoError(t, parts[0].Merge(parts[1:]...))
+	require.LessOrEqual(t, len(admission.acquired)-before, 4)
+	require.NoError(t, parts[0].finalize())
+	require.EqualValues(t, 12*200*4096, parts[0].count())
+	parts[0].Free()
+}
