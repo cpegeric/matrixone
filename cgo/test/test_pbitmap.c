@@ -47,6 +47,9 @@ static size_t distinct(uint64_t *k, size_t n) {
 // check compares a finalized bitmap with the distinct keys want[0..n).
 static void check(void *pb, const uint64_t *want, size_t n, const char *msg) {
     CHECK(mo_pbitmap_count(pb) == n, msg);
+    uint64_t lo, hi;
+    CHECK(mo_pbitmap_range(pb, &lo, &hi) == (n > 0), msg);
+    if (n) CHECK(lo == want[0] && hi == want[n - 1], "range is the smallest and largest key");
     uint64_t *got = malloc((n + 1) * 8);
     CHECK(mo_pbitmap_keys(pb, got, n) == n, msg);
     CHECK(n == 0 || memcmp(got, want, n * 8) == 0, msg);
