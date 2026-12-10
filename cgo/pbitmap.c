@@ -319,18 +319,115 @@ static void mo_pb_sort_segs(mo_pbitmap_t *b) {
 
 // ---- add
 
+// MO_PB_RUN_NOT_TAKEN tells the add loop to add a run key by key.
+#define MO_PB_RUN_NOT_TAKEN (-1)
+
+// mo_pb_add_run adds the n offsets o of page idx in one step: into its bitmap, its
+// segment (grown once to the class it needs, or turned into a bitmap from DENSE), or a
+// new page made for them when there are PROMOTE or more. A run it does not take is left
+// to the add loop. Room is made before anything is changed.
+static int mo_pb_add_run(mo_pbitmap_t *b, uint64_t idx, const uint16_t *o, size_t n) {
+  int status;
+  bool ascending = true;
+  for (size_t i = 1; i < n; i++) ascending = ascending && o[i - 1] < o[i];
+  mo_pb_page_t *p = mo_pb_find(b, idx);
+  if (!p) {
+    if (n < PROMOTE) return MO_PB_RUN_NOT_TAKEN;
+    if (n >= DENSE) {
+      if ((status = mo_pb_ensure_slots(b, 1)) || (status = mo_pb_ensure_bm(b))) return status;
+      p = mo_pb_new_bitmap(b, idx);
+    } else {
+      const int cls = mo_pb_cls_for((uint32_t)n);
+      if ((status = mo_pb_ensure_slots(b, 1)) || (status = mo_pb_ensure_seg(b, cls))) return status;
+      p = mo_pb_new_seg(b, idx, cls);
+      memcpy(b->seg + p->off, o, n * sizeof(uint16_t));
+      p->n = (uint16_t)n;
+      p->kind = ascending ? SEG : SEG | UNSORTED;
+      return MO_PBITMAP_OK;
+    }
+  } else if (p->kind != BITMAP) {
+    const size_t total = (size_t)p->n + n;
+    if (total >= DENSE) {
+      if ((status = mo_pb_ensure_bm(b))) return status;
+      mo_pb_to_bitmap(b, p);
+    } else {
+      // the segment stays sorted when it was and the run is ascending after its last key
+      const bool sorted = p->kind == SEG && ascending && (p->n == 0 || b->seg[p->off + p->n - 1] < o[0]);
+      const int cls = mo_pb_cls_for((uint32_t)total);
+      if (cls != p->cls) {
+        if ((status = mo_pb_ensure_seg(b, cls))) return status;
+        const uint32_t off = mo_pb_blk_alloc(b, cls);
+        memcpy(b->seg + off, b->seg + p->off, p->n * sizeof(uint16_t));
+        mo_pb_blk_free(b, p->cls, p->off);
+        p->off = off;
+        p->cls = (uint8_t)cls;
+      }
+      memcpy(b->seg + p->off + p->n, o, n * sizeof(uint16_t));
+      p->n = (uint16_t)total;
+      p->kind = sorted ? SEG : SEG | UNSORTED;
+      return MO_PBITMAP_OK;
+    }
+  }
+  uint64_t *w = mo_pb_bm(b, p->off), acc = 0;
+  size_t word = o[0] >> 6;
+  for (size_t i = 0; i < n; i++) {
+    if ((size_t)(o[i] >> 6) != word) {
+      w[word] |= acc;
+      word = o[i] >> 6;
+      acc = 0;
+    }
+    acc |= 1ULL << (o[i] & 63);
+  }
+  w[word] |= acc;
+  return MO_PBITMAP_OK;
+}
+
+// MO_PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T. Without NULLs,
+// a run of keys of one page is added in one step (mo_pb_add_run); other keys one by one:
+// a key of a page with an entry goes into it, another into the flat buffer until its
+// page's counter reaches PROMOTE, when the page gets an entry.
 #define MO_PB_DEFINE_ADD(T, NAME)                                                       \
   static int NAME(mo_pbitmap_t *b, const unsigned char *data, size_t nitem,             \
                   const void *nulls, size_t start) {                                    \
     uint64_t lo = b->lo, hi = b->hi, added = 0, cur = UINT64_MAX;                       \
     mo_pb_page_t *p = NULL;                                                             \
     int status = MO_PBITMAP_OK;                                                         \
-    size_t i = start;                                                                   \
+    size_t i = start, looked = start;                                                   \
+    uint16_t run[SPAN];                                                                 \
     for (; i < nitem; i++) {                                                            \
       if (nulls && mo_pb_null(nulls, i)) continue;                                      \
       T x;                                                                              \
       memcpy(&x, data + i * sizeof(T), sizeof(T));                                      \
       const uint64_t k = (uint64_t)x, idx = k >> BITS;                                  \
+      if (!nulls && i >= looked) {                                                      \
+        size_t j = i + 1;                                                               \
+        uint64_t rlo = k, rhi = k;                                                      \
+        run[0] = (uint16_t)(k & MASK);                                                  \
+        for (; j < nitem && j - i < SPAN; j++) {                                        \
+          T y;                                                                          \
+          memcpy(&y, data + j * sizeof(T), sizeof(T));                                  \
+          const uint64_t ky = (uint64_t)y;                                              \
+          if (ky >> BITS != idx) break;                                                 \
+          run[j - i] = (uint16_t)(ky & MASK);                                           \
+          rlo = ky < rlo ? ky : rlo;                                                    \
+          rhi = ky > rhi ? ky : rhi;                                                    \
+        }                                                                               \
+        looked = j;                                                                     \
+        if (j - i > 1) {                                                                \
+          status = mo_pb_add_run(b, idx, run, j - i);                                   \
+          if (status == MO_PBITMAP_OK) {                                                \
+            added += j - i;                                                             \
+            lo = rlo < lo ? rlo : lo;                                                   \
+            hi = rhi > hi ? rhi : hi;                                                   \
+            cur = UINT64_MAX;                                                           \
+            i = j - 1;                                                                  \
+            continue;                                                                   \
+          }                                                                             \
+          if (status != MO_PB_RUN_NOT_TAKEN) break;                                     \
+          status = MO_PBITMAP_OK;                                                       \
+          cur = UINT64_MAX;                                                             \
+        }                                                                               \
+      }                                                                                 \
       if (idx != cur) {                                                                 \
         p = mo_pb_find(b, idx);                                                         \
         cur = idx;                                                                      \

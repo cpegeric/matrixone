@@ -135,11 +135,11 @@ void test_widths_and_nulls(void) {
 
 // A budget stop keeps the rows before it; resuming with the memory it asks for adds
 // every key, and the memory never exceeds the budget given.
-void test_budget(void) {
-    printf("Testing budget...\n");
+static void budget_case(int dense) {
+    printf("Testing budget (%s keys)...\n", dense ? "dense" : "mixed");
     const size_t n = 200000;
     uint64_t *k = malloc(n * 8), *want = malloc(n * 8);
-    for (size_t i = 0; i < n; i++) k[i] = i % 3 ? i : rnd() >> 8;
+    for (size_t i = 0; i < n; i++) k[i] = dense ? i * 3 : i % 3 ? i : rnd() >> 8;
     memcpy(want, k, n * 8);
     size_t u = distinct(want, n);
     void *pb = NULL;
@@ -168,6 +168,11 @@ void test_budget(void) {
     mo_pbitmap_free(pb);
     free(k);
     free(want);
+}
+
+void test_budget(void) {
+    budget_case(0);
+    budget_case(1);
 }
 
 // Merging finished bitmaps of interleaved batches equals one bitmap of all keys; a merge
