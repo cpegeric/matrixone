@@ -30,9 +30,9 @@ LDFLAGS := $(LIBS) -lroaring $(LINKER_FLAGS)
 
 ifeq ($(MO_CL_CUDA),1)
 # test_xcall_cuda compares the C loop against the CUDA kernel, so it only exists in a CUDA build.
-all: test_add.exe test_bloom.exe test_varlena.exe test_cbitmap.exe test_croaring.exe test_sorted64.exe test_pbitmap.exe test_xcall_cuda.exe
+all: test_add.exe test_bloom.exe test_varlena.exe test_cbitmap.exe test_croaring.exe test_sorted64.exe test_pbitmap.exe test_pbitmap_comb.exe test_xcall_cuda.exe
 else
-all: test_add.exe test_bloom.exe test_varlena.exe test_cbitmap.exe test_croaring.exe test_sorted64.exe test_pbitmap.exe
+all: test_add.exe test_bloom.exe test_varlena.exe test_cbitmap.exe test_croaring.exe test_sorted64.exe test_pbitmap.exe test_pbitmap_comb.exe
 endif
 
 test_xcall_cuda.exe: test_xcall_cuda.c ../xcall.h
@@ -49,6 +49,11 @@ test_sorted64.exe: test_sorted64.c
 
 test_pbitmap.exe: test_pbitmap.c
 	$(TEST_CC) $(CFLAGS) -o $@ test_pbitmap.c $(LDFLAGS)
+
+# Standalone: the combined paged bitmap design, checked against references; prints timings.
+# Arguments: key count in millions (default 2), and one shape number (default all).
+test_pbitmap_comb.exe: test_pbitmap_comb.c
+	$(TEST_CC) -O3 -std=c11 -o $@ test_pbitmap_comb.c -lpthread
 
 test_croaring.exe: test_croaring.c
 	$(TEST_CC) $(CFLAGS) -o $@ test_croaring.c $(LDFLAGS)
