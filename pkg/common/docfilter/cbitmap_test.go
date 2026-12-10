@@ -240,19 +240,18 @@ func TestPagedBitmap(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		chunks [][]int64
-		sparse bool
 		want   MembershipFilter
 	}{
 		{name: "dense across a page", chunks: [][]int64{{65530, 65535, 65531}, {65536, 65540, 65531}}, want: &CbitmapFilter{}},
-		{name: "negative keys", chunks: [][]int64{{-1, -2, 0, 4}}, want: &CSorted64Filter{}},
-		{name: "wide range", chunks: [][]int64{{1, 1 << 40, 1 << 50}}, want: &CSorted64Filter{}},
-		{name: "sparse pages", chunks: [][]int64{func() []int64 {
+		{name: "negative keys", chunks: [][]int64{{-1, -2, 0, 4}}, want: &CPagedBitmapFilter{}},
+		{name: "wide range", chunks: [][]int64{{1, 1 << 40, 1 << 50}}, want: &CPagedBitmapFilter{}},
+		{name: "lone keys", chunks: [][]int64{func() []int64 {
 			keys := make([]int64, 200)
 			for i := range keys {
 				keys[i] = int64(i) << 20
 			}
 			return keys
-		}()}, sparse: true},
+		}()}, want: &CPagedBitmapFilter{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			admission := &recordingMemoryAdmission{grant: true}
@@ -260,18 +259,12 @@ func TestPagedBitmap(t *testing.T) {
 			require.NoError(t, err)
 			defer p.Free()
 			var all []int64
-			sparse := false
 			for _, chunk := range tc.chunks {
 				v := int64Vec(append(chunk, 99), uint64(len(chunk)))
-				got, err := p.Add(v)
+				err := p.Add(v)
 				v.Free(mp)
 				require.NoError(t, err)
-				sparse = sparse || got
 				all = append(all, chunk...)
-			}
-			require.Equal(t, tc.sparse, sparse)
-			if tc.sparse {
-				return
 			}
 			keys, free, err := p.Keys()
 			require.NoError(t, err)
@@ -316,9 +309,7 @@ func TestPagedBitmapMembership(t *testing.T) {
 	admission := &recordingMemoryAdmission{grant: true}
 	p, err := NewPagedBitmap(admission)
 	require.NoError(t, err)
-	sparse, err := p.Add(v)
-	require.NoError(t, err)
-	require.False(t, sparse)
+	require.NoError(t, p.Add(v))
 	f, count, err := p.Build(context.Background(), admission)
 	require.NoError(t, err)
 	p.Free()
@@ -385,24 +376,24 @@ func TestPagedBitmapReservesBeforeAllocating(t *testing.T) {
 	refused := &recordingMemoryAdmission{grant: false}
 	p, err := NewPagedBitmap(refused)
 	require.NoError(t, err)
-	_, err = p.Add(v)
-	require.Error(t, err)
+	require.Error(t, p.Add(v))
 	require.NotEmpty(t, refused.acquired)
-	require.Zero(t, p.Count(), "a refused add allocates no page")
+	require.Zero(t, p.bytes(), "a refused add allocates nothing")
 	p.Free()
 
 	granted := &recordingMemoryAdmission{grant: true}
 	p, err = NewPagedBitmap(granted)
 	require.NoError(t, err)
-	_, err = p.Add(v)
-	require.NoError(t, err)
-	require.Equal(t, 3*pagedBitmapPageBytes, p.reserved, "the reservation settles to the pages")
+	require.NoError(t, p.Add(v))
+	require.Equal(t, p.bytes(), p.reserved, "the reservation settles to the memory held")
 	other, err := NewPagedBitmap(granted)
 	require.NoError(t, err)
-	_, err = other.Add(v)
-	require.NoError(t, err)
+	require.NoError(t, other.Add(v))
 	require.NoError(t, p.Merge(other))
-	require.Equal(t, 3*pagedBitmapPageBytes, p.reserved)
+	require.Equal(t, p.bytes(), p.reserved)
+	require.NoError(t, p.finalize())
+	require.EqualValues(t, 3, p.count())
+	require.Equal(t, p.bytes(), p.reserved)
 	p.Free()
 	var acquired, released int64
 	for _, b := range granted.acquired {
@@ -427,57 +418,43 @@ func (a *peakMemoryAdmission) Release(bytes int64) int64 {
 	return a.curr
 }
 
-// An add reserves a page budget beyond the pages it holds, not 8 bytes per key added,
-// and adds every key of a batch that needs more pages than one budget.
-func TestPagedBitmapAddReservesPageBudget(t *testing.T) {
+// The memory reserved stays within a step of the memory held: about 0.125 bytes per
+// key for dense keys and 8 bytes per key, plus the key buffer's growth, for lone keys.
+func TestPagedBitmapReservationFollowsMemoryHeld(t *testing.T) {
 	mp := mpool.MustNewZero()
-	budget := int64(pagedBitmapAddStepPages) * pagedBitmapPageBytes
-
-	dense := &peakMemoryAdmission{}
-	p, err := NewPagedBitmap(dense)
-	require.NoError(t, err)
-	const batches, rows = 256, 8192
-	for b := 0; b < batches; b++ {
-		values := make([]int64, rows)
-		for i := range values {
-			values[i] = int64(b*rows + i)
-		}
-		v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
-		sparse, err := p.Add(v)
-		v.Free(mp)
-		require.NoError(t, err)
-		require.False(t, sparse)
-	}
-	require.EqualValues(t, batches*rows, p.Count())
-	require.LessOrEqual(t, dense.peak, p.pageBytes()+budget)
-	p.Free()
-	require.Zero(t, dense.curr)
-
-	// 100 pages in one batch take several budgets; NULL rows on either side of a
-	// budget stop are not added.
-	spread := &peakMemoryAdmission{}
-	q, err := NewPagedBitmap(spread)
-	require.NoError(t, err)
-	values := make([]int64, 300)
-	nulls := map[int]bool{0: true, 17: true, 150: true, 299: true}
-	for i := range values {
-		values[i] = int64(i%100)<<16 + int64(i)
-		if nulls[i] {
-			values[i] = 1<<40 + int64(i)
-		}
-	}
-	v := buildIntVec(t, mp, types.T_int64.ToType(), values, nulls)
-	defer v.Free(mp)
-	sparse, err := q.Add(v)
-	require.NoError(t, err)
-	require.False(t, sparse)
-	require.Equal(t, 100*pagedBitmapPageBytes, q.pageBytes())
-	require.EqualValues(t, len(values)-len(nulls), q.Count())
-	require.Equal(t, q.pageBytes(), q.reserved)
-	f := q.membership()
-	defer f.Free()
-	for i, k := range values {
-		require.Equal(t, !nulls[i], f.Test(types.EncodeFixed(k)), i)
+	for _, tc := range []struct {
+		name    string
+		key     func(int) int64
+		perKey  float64
+		peakKey float64
+	}{
+		{"dense", func(i int) int64 { return int64(i) }, 0.2, 0.3},
+		{"lone", func(i int) int64 { return int64(i) << 20 }, 8, 24.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			admission := &peakMemoryAdmission{}
+			p, err := NewPagedBitmap(admission)
+			require.NoError(t, err)
+			const batches, rows = 128, 8192
+			for b := 0; b < batches; b++ {
+				values := make([]int64, rows)
+				for i := range values {
+					values[i] = tc.key(b*rows + i)
+				}
+				v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+				err := p.Add(v)
+				v.Free(mp)
+				require.NoError(t, err)
+				require.Equal(t, p.bytes(), p.reserved)
+			}
+			require.NoError(t, p.finalize())
+			n := float64(batches * rows)
+			require.EqualValues(t, batches*rows, p.count())
+			require.LessOrEqual(t, float64(p.bytes())/n, tc.perKey)
+			require.LessOrEqual(t, float64(admission.peak), tc.peakKey*n+float64(pagedBitmapStepBytes))
+			p.Free()
+			require.Zero(t, admission.curr)
+		})
 	}
 }
 
@@ -558,8 +535,8 @@ func TestTestVectorIntoReusesBuffer(t *testing.T) {
 	defer roaring.Free()
 	p, err := NewPagedBitmap(nil)
 	require.NoError(t, err)
-	_, err = p.Add(kv)
-	require.NoError(t, err)
+	require.NoError(t, p.Add(kv))
+	require.NoError(t, p.finalize())
 	paged := p.membership()
 	p.Free()
 	defer paged.Free()
