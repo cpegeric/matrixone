@@ -470,15 +470,10 @@ static void bucket_shape(uint64_t lo, uint64_t hi, flat_t *f) {
   f->nb = (size_t)((hi - lo) >> f->sh) + 1;
 }
 
-// bucket_sort writes the distinct keys of the runs into f, sorted: it splits them into
+// bucket_sort writes the distinct keys of the runs, all in [lo, hi], into f, sorted: it splits them into
 // at most 2^NBUCKET_BITS buckets by their top bits and sorts the buckets on threads.
-static void bucket_sort(uint64_t *const *runs, const size_t *lens, size_t nr, size_t total, int threads, flat_t *f) {
-  uint64_t lo = UINT64_MAX, hi = 0;
-  for (size_t r = 0; r < nr; r++)
-    for (size_t i = 0; i < lens[r]; i++) {
-      lo = runs[r][i] < lo ? runs[r][i] : lo;
-      hi = runs[r][i] > hi ? runs[r][i] : hi;
-    }
+static void bucket_sort(uint64_t *const *runs, const size_t *lens, size_t nr, size_t total, uint64_t lo, uint64_t hi,
+                        int threads, flat_t *f) {
   bucket_shape(lo, hi, f);
   const int sh = f->sh;
   const size_t nb = f->nb;
@@ -520,6 +515,17 @@ static void bucket_sort(uint64_t *const *runs, const size_t *lens, size_t nr, si
   f->bstart = start;
 }
 
+// index_sorted makes f the sorted distinct keys[0..m) with their bucket index.
+static void index_sorted(uint64_t *keys, size_t m, flat_t *f) {
+  bucket_shape(keys[0], keys[m - 1], f);
+  size_t *start = calloc(f->nb + 1, sizeof(size_t));
+  for (size_t i = 0; i < m; i++) start[((keys[i] - f->lo) >> f->sh) + 1]++;
+  for (size_t i = 0; i < f->nb; i++) start[i + 1] += start[i];
+  f->keys = keys;
+  f->n = m;
+  f->bstart = start;
+}
+
 typedef struct { const uint64_t *at, *end; } run_t;
 
 static inline void sift(run_t *h, size_t n, size_t i) {
@@ -549,13 +555,7 @@ static void kway(uint64_t *const *runs, const size_t *lens, size_t nr, size_t to
     if (m == 0 || out[m - 1] != k) out[m++] = k;
   }
   free(h);
-  bucket_shape(out[0], out[m - 1], f);
-  size_t *start = calloc(f->nb + 1, sizeof(size_t));
-  for (size_t i = 0; i < m; i++) start[((out[i] - f->lo) >> f->sh) + 1]++;
-  for (size_t i = 0; i < f->nb; i++) start[i + 1] += start[i];
-  f->keys = out;
-  f->n = m;
-  f->bstart = start;
+  index_sorted(out, m, f);
 }
 
 // set_flat replaces the flat buffer of b by f.
@@ -578,8 +578,13 @@ static void sort_flat(pb_t *b) {
   if (!b->nkeys) return;
   uint64_t *runs[1] = {b->keys};
   const size_t lens[1] = {b->nkeys};
+  uint64_t lo = UINT64_MAX, hi = 0;
+  for (size_t i = 0; i < b->nkeys; i++) {
+    lo = b->keys[i] < lo ? b->keys[i] : lo;
+    hi = b->keys[i] > hi ? b->keys[i] : hi;
+  }
   flat_t f;
-  bucket_sort(runs, lens, 1, b->nkeys, 1, &f);
+  bucket_sort(runs, lens, 1, b->nkeys, lo, hi, 1, &f);
   set_flat(b, &f);
 }
 
@@ -593,11 +598,14 @@ static void pb_merge(pb_t *d, pb_t **srcs, size_t n) {
     total += s->nkeys;
   }
   // Count the flat keys of each page over all collectors; pages with PROMOTE or more
-  // get their keys moved into a segment, or a bitmap from DENSE, without sorting.
-  if (total) {
-    size_t nc = 1;
+  // get their keys moved into a segment, or a bitmap from DENSE, without sorting. A
+  // single collector skips this: its counters already promoted those pages. The pass over
+  // the keys left also records each run's range and whether it is in order.
+  uint16_t *cnt = NULL;
+  size_t nc = 1;
+  if (n > 0 && total) {
     while (nc < total) nc <<= 1;
-    uint16_t *cnt = calloc(nc, 2);
+    cnt = calloc(nc, 2);
     for (size_t r = 0; r <= n; r++) {
       const pb_t *s = r == 0 ? d : srcs[r - 1];
       for (size_t i = 0; i < s->nkeys; i++) {
@@ -605,9 +613,15 @@ static void pb_merge(pb_t *d, pb_t **srcs, size_t n) {
         if (*c < UINT16_MAX) (*c)++;
       }
     }
-    total = 0;
-    for (size_t r = 0; r <= n; r++) {
-      pb_t *s = r == 0 ? d : srcs[r - 1];
+  }
+  uint64_t *runs[n + 1], rlo[n + 1], rhi[n + 1];
+  size_t lens[n + 1];
+  uint64_t lo = UINT64_MAX, hi = 0;
+  int sorted = 1;
+  total = 0;
+  for (size_t r = 0; r <= n; r++) {
+    pb_t *s = r == 0 ? d : srcs[r - 1];
+    if (cnt) {
       size_t m = 0;
       uint64_t cur = UINT64_MAX;
       size_t at = SIZE_MAX;
@@ -632,26 +646,76 @@ static void pb_merge(pb_t *d, pb_t **srcs, size_t n) {
         else s->keys[m++] = k;
       }
       s->nkeys = m;
-      total += m;
     }
-    free(cnt);
+    // range of the keys left
+    const uint64_t *kk = s->keys;
+    const size_t m = s->nkeys;
+    uint64_t l = UINT64_MAX, h = 0;
+    for (size_t i = 0; i < m; i++) {
+      l = kk[i] < l ? kk[i] : l;
+      h = kk[i] > h ? kk[i] : h;
+    }
+    total += m;
+    runs[r] = s->keys;
+    lens[r] = m;
+    rlo[r] = l;
+    rhi[r] = h;
+    lo = m && l < lo ? l : lo;
+    hi = m && h > hi ? h : hi;
   }
+  free(cnt);
   if (total == 0) {
     d->nkeys = 0;
     for (size_t i = 0; i < d->cap; i++)
       if (d->slots[i].kind & 0x80) sort_seg(d, &d->slots[i]);
     return;
   }
-  uint64_t *runs[n + 1];
-  size_t lens[n + 1];
-  for (size_t r = 0; r <= n; r++) {
-    const pb_t *s = r == 0 ? d : srcs[r - 1];
-    runs[r] = s->keys;
-    lens[r] = s->nkeys;
-  }
   flat_t f;
-  if (worker_sort) kway(runs, lens, n + 1, total, &f);
-  else bucket_sort(runs, lens, n + 1, total, THREADS, &f);
+  // Runs whose ranges do not overlap and that are each in order are concatenated in key
+  // order; the order of a run is checked only when the ranges do not overlap.
+  size_t order[n + 1], no = 0;
+  sorted = !worker_sort;
+  if (sorted) {
+    for (size_t r = 0; r <= n; r++)
+      if (lens[r]) order[no++] = r;
+    for (size_t i = 1; i < no; i++) {
+      size_t v = order[i], j = i;
+      for (; j > 0 && rlo[order[j - 1]] > rlo[v]; j--) order[j] = order[j - 1];
+      order[j] = v;
+    }
+    for (size_t i = 1; i < no; i++) sorted &= rhi[order[i - 1]] <= rlo[order[i]];
+    for (size_t i = 0; sorted && i < no; i++) {
+      const uint64_t *kk = runs[order[i]];
+      size_t desc = 0;
+      for (size_t j = 1; j < lens[order[i]]; j++) desc += kk[j - 1] > kk[j];
+      sorted = desc == 0;
+    }
+  }
+  if (sorted && !worker_sort) {
+    uint64_t *out = no == 1 ? runs[order[0]] : malloc(total * 8);
+    size_t m = 0;
+    for (size_t i = 0; i < no; i++)
+      for (size_t j = 0; j < lens[order[i]]; j++) {
+        const uint64_t k = runs[order[i]][j];
+        if (m == 0 || out[m - 1] != k) out[m++] = k;
+      }
+    size_t cap = total;
+    if (no == 1) {
+      pb_t *owner = order[0] == 0 ? d : srcs[order[0] - 1];
+      cap = owner->keycap;
+      owner->keys = NULL;  // out now belongs to d
+    }
+    index_sorted(out, m, &f);
+    set_flat(d, &f);
+    d->keycap = cap;
+    for (size_t i = 0; i < d->cap; i++)
+      if (d->slots[i].kind & 0x80) sort_seg(d, &d->slots[i]);
+    return;
+  } else if (worker_sort) {
+    kway(runs, lens, n + 1, total, &f);
+  } else {
+    bucket_sort(runs, lens, n + 1, total, lo, hi, THREADS, &f);
+  }
   set_flat(d, &f);
   d->keycap = total;
   for (size_t i = 0; i < d->cap; i++)
