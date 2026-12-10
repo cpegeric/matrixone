@@ -28,7 +28,8 @@
 //     their top bits and the buckets are sorted on THREADS threads.
 // Every shape is checked against a sorted reference (key count, lookups, no flat key in
 // a page) and timed against a plain sorted64 build. Exits non-zero on a mismatch.
-// Arguments: key count in millions (default 2), and one shape number (default all).
+// Arguments: key count in millions (default 2), one shape number (default all), and
+// worker sort 0 or 1 (default both).
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -312,7 +313,13 @@ static void sort_seg(pb_t *b, page_t *p) {
   p->kind &= 0x7f;
 }
 
-// pb_finish readies a collector for reads and merges.
+// worker_sort: each collector sorts its flat keys in pb_finish (one thread) and the merge
+// k-way merges them; otherwise the merge sorts them in buckets on threads.
+static int worker_sort;
+static void sort_flat(pb_t *b);
+
+// pb_finish readies a collector for reads and merges; with worker_sort it also sorts its
+// flat keys, on one thread.
 static void pb_finish(pb_t *b) {
   size_t m = 0;
   uint64_t cur = UINT64_MAX;
@@ -326,6 +333,7 @@ static void pb_finish(pb_t *b) {
   b->nkeys = m;
   for (size_t i = 0; i < b->cap; i++)
     if (b->slots[i].kind & 0x80) sort_seg(b, &b->slots[i]);
+  if (worker_sort) sort_flat(b);
 }
 
 // ---- merge
@@ -444,6 +452,137 @@ static void *sort_buckets(void *arg) {
   return NULL;
 }
 
+// flat_t is a sorted distinct key array with its bucket index: bucket b holds the keys
+// with (key - lo) >> sh == b, at keys[bstart[b] .. bstart[b + 1]).
+typedef struct {
+  uint64_t *keys;
+  size_t n;
+  uint64_t lo;
+  int sh;
+  size_t nb;
+  size_t *bstart;
+} flat_t;
+
+static void bucket_shape(uint64_t lo, uint64_t hi, flat_t *f) {
+  const int width = hi > lo ? 64 - __builtin_clzll(hi - lo) : 0;
+  f->lo = lo;
+  f->sh = width > NBUCKET_BITS ? width - NBUCKET_BITS : 0;
+  f->nb = (size_t)((hi - lo) >> f->sh) + 1;
+}
+
+// bucket_sort writes the distinct keys of the runs into f, sorted: it splits them into
+// at most 2^NBUCKET_BITS buckets by their top bits and sorts the buckets on threads.
+static void bucket_sort(uint64_t *const *runs, const size_t *lens, size_t nr, size_t total, int threads, flat_t *f) {
+  uint64_t lo = UINT64_MAX, hi = 0;
+  for (size_t r = 0; r < nr; r++)
+    for (size_t i = 0; i < lens[r]; i++) {
+      lo = runs[r][i] < lo ? runs[r][i] : lo;
+      hi = runs[r][i] > hi ? runs[r][i] : hi;
+    }
+  bucket_shape(lo, hi, f);
+  const int sh = f->sh;
+  const size_t nb = f->nb;
+  size_t *start = calloc(nb + 1, sizeof(size_t));
+  for (size_t r = 0; r < nr; r++)
+    for (size_t i = 0; i < lens[r]; i++) start[((runs[r][i] - lo) >> sh) + 1]++;
+  for (size_t i = 0; i < nb; i++) start[i + 1] += start[i];
+  size_t *pos = malloc(nb * sizeof(size_t));
+  memcpy(pos, start, nb * sizeof(size_t));
+  uint64_t *out = malloc(total * 8);
+  for (size_t r = 0; r < nr; r++)
+    for (size_t i = 0; i < lens[r]; i++) out[pos[(runs[r][i] - lo) >> sh]++] = runs[r][i];
+  free(pos);
+  size_t *cnt = malloc(nb * sizeof(size_t));
+  bucket_job_t jobs[THREADS];
+  pthread_t th[THREADS];
+  size_t b0 = 0;
+  for (int t = 0; t < threads; t++) {
+    size_t b1 = b0;
+    const size_t want = total * (size_t)(t + 1) / (size_t)threads;
+    while (b1 < nb && start[b1] < want) b1++;
+    if (t == threads - 1) b1 = nb;
+    jobs[t] = (bucket_job_t){out, start, cnt, b0, b1, lo, sh};
+    if (threads == 1) sort_buckets(&jobs[t]);
+    else pthread_create(&th[t], NULL, sort_buckets, &jobs[t]);
+    b0 = b1;
+  }
+  for (int t = 0; threads > 1 && t < threads; t++) pthread_join(th[t], NULL);
+  size_t m = 0;
+  for (size_t i = 0; i < nb; i++) {
+    if (m != start[i]) memmove(out + m, out + start[i], cnt[i] * 8);
+    start[i] = m;
+    m += cnt[i];
+  }
+  start[nb] = m;
+  free(cnt);
+  f->keys = out;
+  f->n = m;
+  f->bstart = start;
+}
+
+typedef struct { const uint64_t *at, *end; } run_t;
+
+static inline void sift(run_t *h, size_t n, size_t i) {
+  for (;;) {
+    size_t c = 2 * i + 1;
+    if (c >= n) return;
+    if (c + 1 < n && *h[c + 1].at < *h[c].at) c++;
+    if (*h[i].at <= *h[c].at) return;
+    run_t t = h[i]; h[i] = h[c]; h[c] = t;
+    i = c;
+  }
+}
+
+// kway writes the distinct keys of the sorted runs into f with a k-way merge, then
+// builds the bucket index in one pass.
+static void kway(uint64_t *const *runs, const size_t *lens, size_t nr, size_t total, flat_t *f) {
+  uint64_t *out = malloc(total * 8);
+  run_t *h = malloc(nr * sizeof(run_t));
+  size_t nh = 0, m = 0;
+  for (size_t r = 0; r < nr; r++)
+    if (lens[r]) { h[nh].at = runs[r]; h[nh].end = runs[r] + lens[r]; nh++; }
+  for (size_t i = nh; i-- > 0;) sift(h, nh, i);
+  while (nh) {
+    const uint64_t k = *h[0].at++;
+    if (h[0].at == h[0].end) h[0] = h[--nh];
+    sift(h, nh, 0);
+    if (m == 0 || out[m - 1] != k) out[m++] = k;
+  }
+  free(h);
+  bucket_shape(out[0], out[m - 1], f);
+  size_t *start = calloc(f->nb + 1, sizeof(size_t));
+  for (size_t i = 0; i < m; i++) start[((out[i] - f->lo) >> f->sh) + 1]++;
+  for (size_t i = 0; i < f->nb; i++) start[i + 1] += start[i];
+  f->keys = out;
+  f->n = m;
+  f->bstart = start;
+}
+
+// set_flat replaces the flat buffer of b by f.
+static void set_flat(pb_t *b, const flat_t *f) {
+  free(b->keys);
+  free(b->cnt);
+  free(b->bstart);
+  b->cnt = NULL;
+  b->keys = f->keys;
+  b->nkeys = f->n;
+  b->keycap = f->n;
+  b->lo = f->lo;
+  b->sh = f->sh;
+  b->nb = f->nb;
+  b->bstart = f->bstart;
+}
+
+// sort_flat sorts the flat keys of one collector in buckets, on one thread.
+static void sort_flat(pb_t *b) {
+  if (!b->nkeys) return;
+  uint64_t *runs[1] = {b->keys};
+  const size_t lens[1] = {b->nkeys};
+  flat_t f;
+  bucket_sort(runs, lens, 1, b->nkeys, 1, &f);
+  set_flat(b, &f);
+}
+
 // pb_merge merges the finished srcs into the finished dst.
 static void pb_merge(pb_t *d, pb_t **srcs, size_t n) {
   size_t total = d->nkeys;
@@ -503,66 +642,18 @@ static void pb_merge(pb_t *d, pb_t **srcs, size_t n) {
       if (d->slots[i].kind & 0x80) sort_seg(d, &d->slots[i]);
     return;
   }
-  // The keys left are split into at most NBUCKET buckets by their top bits and the
-  // buckets are sorted on THREADS threads.
-  uint64_t lo = UINT64_MAX, hi = 0;
+  uint64_t *runs[n + 1];
+  size_t lens[n + 1];
   for (size_t r = 0; r <= n; r++) {
     const pb_t *s = r == 0 ? d : srcs[r - 1];
-    for (size_t i = 0; i < s->nkeys; i++) {
-      lo = s->keys[i] < lo ? s->keys[i] : lo;
-      hi = s->keys[i] > hi ? s->keys[i] : hi;
-    }
+    runs[r] = s->keys;
+    lens[r] = s->nkeys;
   }
-  const int width = hi > lo ? 64 - __builtin_clzll(hi - lo) : 0;
-  const int sh = width > NBUCKET_BITS ? width - NBUCKET_BITS : 0;
-  const size_t nb = (size_t)((hi - lo) >> sh) + 1;
-  size_t *start = calloc(nb + 1, sizeof(size_t));
-  for (size_t r = 0; r <= n; r++) {
-    const pb_t *s = r == 0 ? d : srcs[r - 1];
-    for (size_t i = 0; i < s->nkeys; i++) start[((s->keys[i] - lo) >> sh) + 1]++;
-  }
-  for (size_t i = 0; i < nb; i++) start[i + 1] += start[i];
-  size_t *pos = malloc(nb * sizeof(size_t));
-  memcpy(pos, start, nb * sizeof(size_t));
-  uint64_t *out = malloc(total * 8);
-  for (size_t r = 0; r <= n; r++) {
-    const pb_t *s = r == 0 ? d : srcs[r - 1];
-    for (size_t i = 0; i < s->nkeys; i++) out[pos[(s->keys[i] - lo) >> sh]++] = s->keys[i];
-  }
-  free(pos);
-  size_t *cnt = malloc(nb * sizeof(size_t));
-  bucket_job_t jobs[THREADS];
-  pthread_t th[THREADS];
-  size_t b0 = 0;
-  for (int t = 0; t < THREADS; t++) {
-    size_t b1 = b0;
-    const size_t want = total * (size_t)(t + 1) / THREADS;
-    while (b1 < nb && start[b1] < want) b1++;
-    if (t == THREADS - 1) b1 = nb;
-    jobs[t] = (bucket_job_t){out, start, cnt, b0, b1, lo, sh};
-    pthread_create(&th[t], NULL, sort_buckets, &jobs[t]);
-    b0 = b1;
-  }
-  for (int t = 0; t < THREADS; t++) pthread_join(th[t], NULL);
-  size_t m = 0;
-  for (size_t i = 0; i < nb; i++) {
-    if (m != start[i]) memmove(out + m, out + start[i], cnt[i] * 8);
-    start[i] = m;
-    m += cnt[i];
-  }
-  start[nb] = m;
-  free(cnt);
-  free(d->keys);
-  free(d->cnt);
-  free(d->bstart);
-  d->cnt = NULL;
-  d->keys = out;
-  d->nkeys = m;
+  flat_t f;
+  if (worker_sort) kway(runs, lens, n + 1, total, &f);
+  else bucket_sort(runs, lens, n + 1, total, THREADS, &f);
+  set_flat(d, &f);
   d->keycap = total;
-  d->lo = lo;
-  d->sh = sh;
-  d->nb = nb;
-  d->bstart = start;
   for (size_t i = 0; i < d->cap; i++)
     if (d->slots[i].kind & 0x80) sort_seg(d, &d->slots[i]);
 }
@@ -606,10 +697,11 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 int main(int argc, char **argv) {
   const size_t n = (argc > 1 ? (size_t)atol(argv[1]) : 2) << 20, batch = 8192, probes = 1 << 20;
   const int only = argc > 2 ? atoi(argv[2]) : -1;
+  const int mode = argc > 3 ? atoi(argv[3]) : -1;
   const char *names[] = {"dense", "10%", "1%", "cluster", "lone", "random", "spread", "mixed"};
   uint64_t *k = malloc(n * 8), *q = malloc(probes * 8), *ref = malloc(n * 8);
-  printf("page %u keys, bitmap at %u keys, own page from %u keys\n", SPAN, DENSE, PROMOTE);
-  printf("%-7s | %-28s | %-46s | %-9s %-8s %-8s %-8s\n", "keys", "1 collector: add + finish", "8 collectors: add, finish max/sum, merge", "memory/key", "probe", "pages", "bitmaps");
+  printf("page %u keys, bitmap at %u keys, own page from %u keys; flat keys sorted by the merge on %d threads (merge) or by each worker, then k-way merged (worker)\n", SPAN, DENSE, PROMOTE, THREADS);
+  printf("%-14s | %-27s | %-55s | %-22s | %s\n", "keys / sort", "1 collector (add + finish)", "8 collectors wall (add + slowest finish + merge)", "memory 1c, 8c, lookup", "after 8-collector merge");
   for (int shape = 0; shape < 8; shape++) {
     if (only >= 0 && shape != only) continue;
     uint64_t x = 88172645463325252ULL;
@@ -622,6 +714,8 @@ int main(int argc, char **argv) {
     memcpy(ref, k, n * 8);
     const size_t distinct = sort_distinct(ref, n);
     for (size_t i = 0; i < probes; i++) q[i] = k[(i * 2654435761u) % n] + (i & 1);
+    for (worker_sort = 0; worker_sort <= 1; worker_sort++) {
+    if (mode >= 0 && worker_sort != mode) continue;
     double a1 = 1e9, f1 = 1e9, a8 = 1e9, fmax = 1e9, fsum = 1e9, mg = 1e9, pr = 1e9, mem = 0;
     size_t pages = 0, bms = 0, hits1 = 0, hits8 = 0, pages8 = 0, bms8 = 0, flat8 = 0;
     double mem8 = 0;
@@ -678,6 +772,11 @@ int main(int argc, char **argv) {
       pages8 = parts[0].npages; bms8 = parts[0].nbm; flat8 = parts[0].nkeys; mem8 = (double)pb_bytes(&parts[0]) / n;
       for (int c = 0; c < 8; c++) pb_free(&parts[c]);
     }
+    if (hits1 != hits8) failures++, printf("HITS MISMATCH %zu %zu\n", hits1, hits8);
+    printf("%-7s %-6s | %6.1f ms (%5.1f + %5.1f)   | %6.1f ms (%5.1f + %5.1f + %5.1f; finish sum %5.1f) | %6.2f B %6.2f B %6.1f ns | %zu/%zu pages/bitmaps, %zu flat\n",
+           names[shape], worker_sort ? "worker" : "merge", a1 + f1, a1, f1, a8 + fmax + mg, a8, fmax, mg, fsum, mem, mem8, pr * 1e6 / probes, pages8, bms8, flat8);
+    (void)pages; (void)bms;
+    }
     // pure sorted64: append every key, then sort and deduplicate once
     double s1 = 1e9, s8a = 1e9, s8m = 1e9;
     for (int r = 0; r < 5; r++) {
@@ -715,11 +814,7 @@ int main(int argc, char **argv) {
       s8a = t1 - t0 < s8a ? t1 - t0 : s8a;
       s8m = t2 - t1 < s8m ? t2 - t1 : s8m;
     }
-    printf("          pure sorted64: 1 collector %.1f ms; 8 collectors append %.1f + merge %.1f ms; 8-16 B/key\n", s1, s8a, s8m);
-    if (hits1 != hits8) failures++, printf("HITS MISMATCH %zu %zu\n", hits1, hits8);
-    printf("%-7s | %6.1f + %6.1f ms          | %6.1f, %5.1f / %5.1f, %6.1f ms            | %6.2f B  %5.1f ns %-8zu %-8zu\n",
-           names[shape], a1, f1, a8, fmax, fsum, mg, mem, pr * 1e6 / probes, pages, bms);
-    printf("          after the 8-collector merge: %zu pages, %zu bitmaps, %zu flat keys, %.2f B/key\n", pages8, bms8, flat8, mem8);
+    printf("%-7s %-6s | %6.1f ms                  | %6.1f ms (%5.1f + %5.1f)                       |  8-16 B\n", names[shape], "sorted64", s1, s8a + s8m, s8a, s8m);
   }
   if (failures) printf("%d failures\n", failures);
   else printf("All pbitmap design checks passed\n");

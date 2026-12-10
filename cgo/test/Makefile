@@ -51,7 +51,7 @@ test_pbitmap.exe: test_pbitmap.c
 	$(TEST_CC) $(CFLAGS) -o $@ test_pbitmap.c $(LDFLAGS)
 
 # Standalone: the combined paged bitmap design, checked against references; prints timings.
-# Arguments: key count in millions (default 2), and one shape number (default all).
+# Arguments: key count in millions (default 2), one shape number (default all), worker sort 0 or 1 (default both).
 test_pbitmap_comb.exe: test_pbitmap_comb.c
 	$(TEST_CC) -O3 -std=c11 -o $@ test_pbitmap_comb.c -lpthread
 
